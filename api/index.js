@@ -1,5 +1,6 @@
 // Use plain puppeteer instead of puppeteer-extra
 const puppeteer = require("puppeteer");
+const crypto = require("crypto");
 
 // Load environment variables in development
 if (process.env.NODE_ENV !== "production") {
@@ -476,13 +477,36 @@ async function consumeContextQuota(ctx, count = 1) {
   return ctx.quota;
 }
 
+// In-memory brute-force protection for admin authentication
+const ADMIN_MAX_FAILED_ATTEMPTS = 5;
+const ADMIN_LOCKOUT_MS = 15 * 60 * 1000;
+const adminAuthAttempts = new Map();
+
+function getClientIpForAdminLock(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (forwarded) {
+    const firstIp = String(forwarded).split(',')[0].trim();
+    if (firstIp) return firstIp;
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function timingSafeMatch(a, b) {
+  const bufA = Buffer.from(String(a || ''), 'utf8');
+  const bufB = Buffer.from(String(b || ''), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 // Vercel serverless function & local Node.js handler
 module.exports = async (req, res) => {
-  // Enable CORS
+  // Enable CORS & anti-indexing headers for API endpoints
   res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
   res.setHeader('Access-Control-Allow-Headers', 'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization, X-Sorot-Fingerprint, x-admin-code');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
@@ -676,20 +700,44 @@ module.exports = async (req, res) => {
     }
   }
 
-  // Helper to verify admin passcode
-  const checkAdminAuth = () => {
+  // Helper to verify admin passcode (constant-time comparison + brute-force lockout)
+  const checkAdminAuth = (explicitCode = null) => {
     const adminCode = (process.env.ADMIN_SECRET_CODE || 'sorotganteng').trim();
-    const provided = (req.headers['x-admin-code'] || req.headers['authorization']?.replace(/^Bearer\s+/i, '') || '').trim();
-    return provided === adminCode;
+    const provided = (
+      explicitCode !== null
+        ? explicitCode
+        : (req.headers['x-admin-code'] || req.headers['authorization']?.replace(/^Bearer\s+/i, '') || '')
+    ).trim();
+    return Boolean(provided && timingSafeMatch(provided, adminCode));
   };
 
   // --- Admin GUI Endpoints (/api/admin/*) ---
   if (parsed.pathname.startsWith('/api/admin')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    const clientIp = getClientIpForAdminLock(req);
+    const nowMs = Date.now();
+    const attemptState = adminAuthAttempts.get(clientIp);
+    if (attemptState && attemptState.lockedUntil && nowMs < attemptState.lockedUntil) {
+      const waitMin = Math.ceil((attemptState.lockedUntil - nowMs) / 60000);
+      return res.status(429).json({
+        ok: false,
+        error: `Terlalu banyak percobaan gagal. Akses dikunci sementara (${waitMin} menit lagi).`
+      });
+    }
+
+    const recordAdminFailure = () => {
+      const prev = adminAuthAttempts.get(clientIp) || { count: 0, lockedUntil: 0 };
+      const nextCount = (prev.lockedUntil && nowMs >= prev.lockedUntil) ? 1 : prev.count + 1;
+      const lockedUntil = nextCount >= ADMIN_MAX_FAILED_ATTEMPTS ? nowMs + ADMIN_LOCKOUT_MS : 0;
+      adminAuthAttempts.set(clientIp, { count: nextCount, lockedUntil });
+      return { nextCount, lockedUntil };
+    };
+
     // 1. Verify Passcode
     if (parsed.pathname === '/api/admin/verify' && req.method === 'POST') {
-      const adminCode = (process.env.ADMIN_SECRET_CODE || 'sorotganteng').trim();
       const codeInput = (body?.code || '').trim();
-      if (codeInput === adminCode) {
+      if (checkAdminAuth(codeInput)) {
+        adminAuthAttempts.delete(clientIp);
         return res.status(200).json({
           ok: true,
           message: 'Akses admin berhasil diverifikasi',
@@ -698,16 +746,21 @@ module.exports = async (req, res) => {
           ...pool.getStatus(true)
         });
       }
-      return res.status(401).json({
+      const { nextCount, lockedUntil } = recordAdminFailure();
+      return res.status(lockedUntil ? 429 : 401).json({
         ok: false,
-        error: 'Code masuk salah. Akses ditolak.'
+        error: lockedUntil
+          ? 'Terlalu banyak percobaan salah. Akses dikunci selama 15 menit.'
+          : `Code masuk salah (${nextCount}/${ADMIN_MAX_FAILED_ATTEMPTS}). Akses ditolak.`
       });
     }
 
     // Authentication Gate for all subsequent admin actions
     if (!checkAdminAuth()) {
+      recordAdminFailure();
       return res.status(401).json({ error: 'Unauthorized: Invalid admin code' });
     }
+    adminAuthAttempts.delete(clientIp);
 
     // 2. Get full pool details
     if (parsed.pathname === '/api/admin/tokens' && req.method === 'GET') {
