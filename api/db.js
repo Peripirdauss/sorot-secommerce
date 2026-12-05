@@ -99,28 +99,36 @@ class SupabaseDB {
           }
         }
       );
-      return Array.isArray(updated) && updated[0] ? updated[0] : existing;
+      const row = Array.isArray(updated) && updated[0] ? updated[0] : existing;
+      return {
+        ...existing,
+        ...(row && typeof row === 'object' ? row : {}),
+        email: (row && row.email) || existing.email || cleanEmail
+      };
     }
+
+    const insertPayload = {
+      email: cleanEmail,
+      name: name || '',
+      picture: picture || '',
+      google_sub: google_sub || '',
+      quota_used: 0,
+      quota_max: 50,
+      is_unlimited: false,
+      is_blocked: false,
+      notes: '',
+      first_seen: nowIso,
+      last_seen: nowIso
+    };
 
     const created = await this.request('sorot_users', {
       method: 'POST',
       headers: { Prefer: 'return=representation' },
-      body: {
-        email: cleanEmail,
-        name: name || '',
-        picture: picture || '',
-        google_sub: google_sub || '',
-        quota_used: 0,
-        quota_max: 50,
-        is_unlimited: false,
-        is_blocked: false,
-        notes: '',
-        first_seen: nowIso,
-        last_seen: nowIso
-      }
+      body: insertPayload
     });
 
-    return Array.isArray(created) && created[0] ? created[0] : created;
+    const row = Array.isArray(created) ? created[0] : created;
+    return (row && row.email) ? row : insertPayload;
   }
 
   async registerEmailUser({ email, name = '', passwordHash }) {

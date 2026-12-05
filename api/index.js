@@ -377,17 +377,21 @@ async function resolveUserContext(req) {
   const sessionUser = auth.extractSessionFromRequest(req);
   if (sessionUser && sessionUser.email) {
     if (db.isConfigured()) {
-      let userRecord = await db.getUser(sessionUser.email);
-      if (!userRecord) {
-        userRecord = await db.upsertUserOnLogin(sessionUser);
+      try {
+        let userRecord = await db.getUser(sessionUser.email);
+        if (!userRecord) {
+          userRecord = await db.upsertUserOnLogin(sessionUser);
+        }
+        return {
+          mode: 'supabase',
+          authenticated: true,
+          loginRequired: false,
+          user: userRecord,
+          quota: formatSupabaseQuota(userRecord)
+        };
+      } catch (dbErr) {
+        console.warn('[Auth] Supabase lookup failed during session resolve:', dbErr.message);
       }
-      return {
-        mode: 'supabase',
-        authenticated: true,
-        loginRequired: false,
-        user: userRecord,
-        quota: formatSupabaseQuota(userRecord)
-      };
     }
 
     const key = `google:${sessionUser.email}`;
@@ -611,13 +615,22 @@ module.exports = async (req, res) => {
 
       let userQuota = null;
       if (db.isConfigured()) {
-        const dbUser = await db.upsertUserOnLogin({
-          email: googleProfile.email,
-          name: googleProfile.name,
-          picture: googleProfile.picture,
-          google_sub: googleProfile.sub
-        });
-        userQuota = formatSupabaseQuota(dbUser);
+        try {
+          const dbUser = await db.upsertUserOnLogin({
+            email: googleProfile.email,
+            name: googleProfile.name,
+            picture: googleProfile.picture,
+            google_sub: googleProfile.sub
+          });
+          userQuota = formatSupabaseQuota(dbUser);
+          if (!userQuota.email) userQuota.email = googleProfile.email;
+        } catch (dbErr) {
+          console.error('[Auth] Supabase upsert failed on Google login:', dbErr.message);
+          return res.status(500).json({
+            ok: false,
+            error: `Gagal menyimpan akun ke Supabase: ${dbErr.message}. Pastikan SUPABASE_SERVICE_ROLE_KEY (bukan anon key) dan schema.sql sudah terpasang.`
+          });
+        }
       } else {
         const usage = limiter.getUsage(`google:${googleProfile.email}`);
         userQuota = {

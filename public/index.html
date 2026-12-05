@@ -41,6 +41,20 @@
   <main class="main-content">
     <div class="container">
 
+      <!-- Dismissible Notification Banner -->
+      <div id="authPromoBanner" style="display: none; align-items: center; justify-content: space-between; gap: var(--space-sm); padding: var(--space-xs) var(--space-md); margin-bottom: var(--space-md); border-radius: var(--radius-card); border: var(--rule-hair) solid var(--color-accent-2); background: var(--color-accent-wash); color: var(--color-ink); flex-wrap: wrap;">
+        <div style="display: flex; align-items: center; gap: var(--space-xs); flex: 1; min-width: 240px;">
+          <span class="pill-badge pill-viral" id="authBannerBadge" style="flex-shrink: 0;">Info Akses</span>
+          <span id="authBannerText" style="font-size: var(--text-xs); line-height: 1.45; font-weight: 500;">
+            Untuk mendapatkan limit lebih tinggi, silakan login atau daftar akun terlebih dahulu.
+          </span>
+        </div>
+        <div style="display: flex; align-items: center; gap: var(--space-xs); flex-shrink: 0;">
+          <button type="button" class="btn btn-primary btn-sm" id="authBannerCtaBtn">Masuk / Daftar</button>
+          <button type="button" class="btn btn-sm" id="closeAuthBannerBtn" aria-label="Tutup notifikasi" title="Tutup notifikasi" style="padding: 4px 9px; font-weight: 700;">&times;</button>
+        </div>
+      </div>
+
       <!-- Metrics Ledger (4-column responsive grid) -->
       <section class="metrics-strip">
         <div class="metric-cell">
@@ -2014,6 +2028,81 @@
       return headers;
     }
 
+    function updateAuthBanner(customErrorMsg = null) {
+      const banner = document.getElementById('authPromoBanner');
+      const badge = document.getElementById('authBannerBadge');
+      const textEl = document.getElementById('authBannerText');
+      const ctaBtn = document.getElementById('authBannerCtaBtn');
+      if (!banner || !badge || !textEl || !ctaBtn) return;
+
+      if (customErrorMsg) {
+        sessionStorage.removeItem('sorot_banner_dismissed');
+        banner.style.background = 'var(--color-error-wash, #fef2f2)';
+        banner.style.borderColor = 'var(--color-error)';
+        badge.className = 'pill-badge pill-underperforming';
+        badge.textContent = 'Login Gagal';
+        textEl.textContent = customErrorMsg;
+        ctaBtn.style.display = 'inline-flex';
+        ctaBtn.textContent = 'Coba Masuk Lagi';
+        ctaBtn.onclick = () => openLoginModal(customErrorMsg, 'login');
+        banner.style.display = 'flex';
+        return;
+      }
+
+      if (sessionStorage.getItem('sorot_banner_dismissed') === '1') {
+        banner.style.display = 'none';
+        return;
+      }
+
+      if (currentAuthUser && currentAuthUser.email) {
+        if (currentAuthUser.isBlocked) {
+          banner.style.background = 'var(--color-error-wash, #fef2f2)';
+          banner.style.borderColor = 'var(--color-error)';
+          badge.className = 'pill-badge pill-underperforming';
+          badge.textContent = 'Akun Dibatasi';
+          textEl.textContent = `Akun ${currentAuthUser.email} saat ini dibatasi oleh admin. Hubungi tim kami untuk mengaktifkan kembali.`;
+          ctaBtn.style.display = 'none';
+        } else if (currentAuthUser.isUnlimited) {
+          banner.style.background = 'var(--color-accent-wash)';
+          banner.style.borderColor = 'var(--color-accent-2)';
+          badge.className = 'pill-badge pill-viral';
+          badge.textContent = 'VIP Aktif';
+          textEl.textContent = `Login berhasil sebagai ${currentAuthUser.name || currentAuthUser.email}. Akses VIP Unlimited Anda sudah aktif!`;
+          ctaBtn.style.display = 'none';
+        } else {
+          const used = currentAuthUser.used ?? 0;
+          const max = currentAuthUser.max ?? 50;
+          banner.style.background = 'var(--color-accent-wash)';
+          banner.style.borderColor = 'var(--color-accent-2)';
+          badge.className = 'pill-badge pill-viral';
+          badge.textContent = 'Akun Aktif';
+          textEl.textContent = `Berhasil login sebagai ${currentAuthUser.name || currentAuthUser.email} (Kuota: ${used}/${max} link). Butuh limit lebih tinggi atau VIP Unlimited?`;
+          ctaBtn.style.display = 'inline-flex';
+          ctaBtn.textContent = 'Upgrade Limit';
+          ctaBtn.onclick = () => openQuotaModal(currentAuthUser);
+        }
+        banner.style.display = 'flex';
+        return;
+      }
+
+      // Guest (not logged in)
+      banner.style.background = 'var(--color-accent-wash)';
+      banner.style.borderColor = 'var(--color-accent-2)';
+      badge.className = 'pill-badge pill-viral';
+      badge.textContent = 'Unlock Limit';
+      textEl.textContent = 'Untuk mendapatkan limit lebih tinggi, menyimpan riwayat kuota, dan akses VIP Unlimited, silakan login atau daftar akun terlebih dahulu.';
+      ctaBtn.style.display = 'inline-flex';
+      ctaBtn.textContent = 'Masuk / Daftar';
+      ctaBtn.onclick = () => openLoginModal(null, 'login');
+      banner.style.display = 'flex';
+    }
+
+    document.getElementById('closeAuthBannerBtn').addEventListener('click', () => {
+      sessionStorage.setItem('sorot_banner_dismissed', '1');
+      const banner = document.getElementById('authPromoBanner');
+      if (banner) banner.style.display = 'none';
+    });
+
     function updateAuthUI() {
       const container = document.getElementById('authNavContainer');
       const googleBtnWrap = document.getElementById('googleHeaderBtn');
@@ -2030,13 +2119,13 @@
         googleModalSection.style.display = authConfig.googleEnabled ? 'block' : 'none';
       }
 
-      if (currentAuthUser && currentAuthUser.email) {
-        if (googleBtnWrap) googleBtnWrap.style.display = 'none';
-        if (openAuthBtn) openAuthBtn.style.display = 'none';
+      if (currentAuthUser && (currentAuthUser.email || currentAuthUser.name)) {
+        if (googleBtnWrap) googleBtnWrap.style.setProperty('display', 'none', 'important');
+        if (openAuthBtn) openAuthBtn.style.setProperty('display', 'none', 'important');
         userChip.style.display = 'flex';
         avatarImg.src = currentAuthUser.picture || '/brand/sorot-icon.png';
         userNameText.textContent = currentAuthUser.name || currentAuthUser.email;
-        userNameText.title = currentAuthUser.email;
+        userNameText.title = currentAuthUser.email || currentAuthUser.name || '';
       } else {
         userChip.style.display = 'none';
         if (openAuthBtn) openAuthBtn.style.display = 'inline-flex';
@@ -2044,6 +2133,8 @@
           googleBtnWrap.style.display = authConfig.googleEnabled ? 'block' : 'none';
         }
       }
+
+      updateAuthBanner();
     }
 
     let authModalMode = 'login'; // 'login' | 'register'
@@ -2120,6 +2211,7 @@
       try {
         const res = await fetch(endpoint, {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email, password, name })
         });
@@ -2131,6 +2223,7 @@
         if (data.token) {
           localStorage.setItem('sorot_auth_token', data.token);
         }
+        sessionStorage.removeItem('sorot_banner_dismissed');
         currentAuthUser = data.user;
         updateAuthUI();
         updateQuotaBadge(data.user);
@@ -2145,6 +2238,7 @@
       } catch (err) {
         alertBox.textContent = err.message;
         alertBox.style.display = 'block';
+        updateAuthBanner(err.message);
       } finally {
         submitBtn.disabled = false;
         submitBtn.textContent = origLabel;
@@ -2194,13 +2288,17 @@
     }
 
     async function handleGoogleCredentialResponse(response) {
-      if (!response || !response.credential) return;
+      if (!response || !response.credential) {
+        updateAuthBanner('Google tidak mengirimkan token login. Silakan coba lagi.');
+        return;
+      }
       const alertBox = document.getElementById('loginModalAlert');
       if (alertBox) alertBox.style.display = 'none';
 
       try {
         const res = await fetch('/api/auth/google', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ credential: response.credential })
         });
@@ -2212,6 +2310,7 @@
         if (data.token) {
           localStorage.setItem('sorot_auth_token', data.token);
         }
+        sessionStorage.removeItem('sorot_banner_dismissed');
         currentAuthUser = data.user;
         updateAuthUI();
         updateQuotaBadge(data.user);
@@ -2222,15 +2321,17 @@
           alertBox.textContent = err.message;
           alertBox.style.display = 'block';
         }
+        updateAuthBanner(err.message);
         showNotice(`Login gagal: ${err.message}`, 'error');
       }
     }
 
     document.getElementById('logoutUserBtn').addEventListener('click', async () => {
       try {
-        await fetch('/api/auth/logout', { method: 'POST' });
+        await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
       } catch (e) {}
       localStorage.removeItem('sorot_auth_token');
+      sessionStorage.removeItem('sorot_banner_dismissed');
       currentAuthUser = null;
       if (window.google && window.google.accounts) {
         window.google.accounts.id.disableAutoSelect();
@@ -2283,6 +2384,7 @@
     async function fetchQuotaStatus() {
       try {
         const res = await fetch('/api/quota', {
+          credentials: 'same-origin',
           headers: getAuthHeaders()
         });
         if (res.ok) {
@@ -2296,7 +2398,10 @@
 
     async function initAuthAndQuota() {
       try {
-        const res = await fetch('/api/auth/config', { headers: getAuthHeaders() });
+        const res = await fetch('/api/auth/config', {
+          credentials: 'same-origin',
+          headers: getAuthHeaders()
+        });
         if (res.ok) {
           const cfg = await res.json();
           authConfig = {
@@ -2310,11 +2415,12 @@
           } else {
             currentAuthUser = null;
           }
-          updateAuthUI();
           loadGoogleGisScript();
         }
       } catch (e) {
         console.warn('Could not load auth config:', e);
+      } finally {
+        updateAuthUI();
       }
       await fetchQuotaStatus();
     }
