@@ -4,6 +4,11 @@
  */
 
 class SupabaseDB {
+  constructor() {
+    this.recentTrafficBuffer = [];
+    this.trafficTableAvailable = true;
+  }
+
   getConfig() {
     const url = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
     const key = (
@@ -463,6 +468,184 @@ class SupabaseDB {
         console.warn('[SupabaseDB] Failed updating token telemetry:', e.message);
       }
     }
+  }
+
+  // --- Traffic & Usage Analytics ---
+  async logTraffic(event = {}) {
+    const entry = {
+      event_type: String(event.event_type || 'page_view').slice(0, 40),
+      actor: String(event.actor || 'anonymous').slice(0, 160),
+      path: String(event.path || '/').slice(0, 200),
+      ip: String(event.ip || '').slice(0, 80),
+      country: String(event.country || '').slice(0, 16),
+      device: String(event.device || 'Desktop').slice(0, 24),
+      referrer: String(event.referrer || '').slice(0, 300),
+      items_count: Math.max(0, parseInt(event.items_count, 10) || 0),
+      status: String(event.status || 'ok').slice(0, 40),
+      duration_ms: Math.max(0, parseInt(event.duration_ms, 10) || 0),
+      created_at: new Date().toISOString()
+    };
+
+    this.recentTrafficBuffer.unshift(entry);
+    if (this.recentTrafficBuffer.length > 300) {
+      this.recentTrafficBuffer.length = 300;
+    }
+
+    if (!this.isConfigured() || !this.trafficTableAvailable) return;
+
+    try {
+      await this.request('sorot_traffic', {
+        method: 'POST',
+        body: entry
+      });
+    } catch (e) {
+      if (/sorot_traffic|relation|does not exist|schema cache/i.test(e.message)) {
+        this.trafficTableAvailable = false;
+      } else {
+        console.warn('[SupabaseDB] Failed to log traffic:', e.message);
+      }
+    }
+  }
+
+  _toWibDateKey(isoOrTs) {
+    const ms = typeof isoOrTs === 'number' ? isoOrTs : new Date(isoOrTs || Date.now()).getTime();
+    return new Date(ms + 7 * 3600 * 1000).toISOString().slice(0, 10);
+  }
+
+  async getTrafficAnalytics(days = 7) {
+    const numDays = Math.min(30, Math.max(1, parseInt(days, 10) || 7));
+    const cutoffIso = new Date(Date.now() - numDays * 24 * 3600 * 1000).toISOString();
+
+    let rows = this.recentTrafficBuffer;
+    let tableReady = false;
+
+    if (this.isConfigured()) {
+      try {
+        const dbRows = await this.request(
+          `sorot_traffic?created_at=gte.${encodeURIComponent(cutoffIso)}&select=*&order=created_at.desc&limit=2500`
+        );
+        if (Array.isArray(dbRows)) {
+          rows = dbRows;
+          tableReady = true;
+          this.trafficTableAvailable = true;
+        }
+      } catch (e) {
+        if (/sorot_traffic|relation|does not exist|schema cache/i.test(e.message)) {
+          this.trafficTableAvailable = false;
+          tableReady = false;
+        } else {
+          console.warn('[SupabaseDB] Failed querying traffic:', e.message);
+        }
+      }
+    }
+
+    const todayKey = this._toWibDateKey(Date.now());
+    const dailyMap = new Map();
+    for (let i = numDays - 1; i >= 0; i--) {
+      const dKey = this._toWibDateKey(Date.now() - i * 24 * 3600 * 1000);
+      dailyMap.set(dKey, {
+        date: dKey,
+        label: dKey.slice(5),
+        visits: 0,
+        uniqueSet: new Set(),
+        scrapes: 0,
+        videos: 0
+      });
+    }
+
+    const allUnique7d = new Set();
+    const todayUnique = new Set();
+    const countryCounts = new Map();
+    const deviceCounts = { Desktop: 0, Mobile: 0 };
+    const eventCounts = {};
+
+    let todayVisits = 0;
+    let todayScrapes = 0;
+    let todayVideos = 0;
+    let totalVisits7d = 0;
+    let totalScrapes7d = 0;
+    let totalVideos7d = 0;
+
+    for (const row of rows) {
+      const dKey = this._toWibDateKey(row.created_at);
+      const bucket = dailyMap.get(dKey);
+      const evType = row.event_type || 'page_view';
+      const actorKey = row.actor || row.ip || 'anonymous';
+      const isScrape = evType === 'scrape_urls' || evType === 'scrape_profile';
+      const isVisit = evType === 'page_view';
+
+      eventCounts[evType] = (eventCounts[evType] || 0) + 1;
+
+      if (row.device === 'Mobile') deviceCounts.Mobile++;
+      else deviceCounts.Desktop++;
+
+      const country = row.country || 'Unknown';
+      countryCounts.set(country, (countryCounts.get(country) || 0) + 1);
+
+      if (bucket) {
+        bucket.uniqueSet.add(actorKey);
+        allUnique7d.add(actorKey);
+        if (isVisit) {
+          bucket.visits++;
+          totalVisits7d++;
+        }
+        if (isScrape) {
+          bucket.scrapes++;
+          totalScrapes7d++;
+          if (row.status === 'ok') {
+            const cnt = row.items_count || 0;
+            bucket.videos += cnt;
+            totalVideos7d += cnt;
+          }
+        }
+      }
+
+      if (dKey === todayKey) {
+        todayUnique.add(actorKey);
+        if (isVisit) todayVisits++;
+        if (isScrape) {
+          todayScrapes++;
+          if (row.status === 'ok') todayVideos += (row.items_count || 0);
+        }
+      }
+    }
+
+    const dailySeries = Array.from(dailyMap.values()).map(d => ({
+      date: d.date,
+      label: d.label,
+      visits: d.visits,
+      uniqueVisitors: d.uniqueSet.size,
+      scrapes: d.scrapes,
+      videos: d.videos
+    }));
+
+    const topCountries = Array.from(countryCounts.entries())
+      .map(([country, count]) => ({ country, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 8);
+
+    return {
+      tableReady,
+      supabaseConfigured: this.isConfigured(),
+      days: numDays,
+      today: {
+        visits: todayVisits,
+        uniqueVisitors: todayUnique.size,
+        scrapes: todayScrapes,
+        videos: todayVideos
+      },
+      totals: {
+        visits: totalVisits7d,
+        uniqueVisitors: allUnique7d.size,
+        scrapes: totalScrapes7d,
+        videos: totalVideos7d
+      },
+      dailySeries,
+      topCountries,
+      deviceSplit: deviceCounts,
+      eventBreakdown: eventCounts,
+      recentEvents: rows.slice(0, 40)
+    };
   }
 }
 

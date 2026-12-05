@@ -38,10 +38,27 @@ ALTER TABLE public.sorot_tokens ADD COLUMN IF NOT EXISTS is_exhausted BOOLEAN NO
 ALTER TABLE public.sorot_tokens ADD COLUMN IF NOT EXISTS last_error TEXT DEFAULT '';
 ALTER TABLE public.sorot_tokens ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMPTZ;
 
--- Index untuk sorting user terbaru di dashboard admin
+CREATE TABLE IF NOT EXISTS public.sorot_traffic (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  event_type TEXT NOT NULL DEFAULT 'page_view',
+  actor TEXT DEFAULT 'anonymous',
+  path TEXT DEFAULT '/',
+  ip TEXT DEFAULT '',
+  country TEXT DEFAULT '',
+  device TEXT DEFAULT 'Desktop',
+  referrer TEXT DEFAULT '',
+  items_count INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'ok',
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Index untuk sorting user & traffic terbaru di dashboard admin
 CREATE INDEX IF NOT EXISTS idx_sorot_users_last_seen ON public.sorot_users (last_seen DESC);
+CREATE INDEX IF NOT EXISTS idx_sorot_traffic_created_at ON public.sorot_traffic (created_at DESC);
 
 -- Aktifkan RLS (Row Level Security) agar tabel aman dari akses langsung browser publik.
 -- Backend Node.js menggunakan SUPABASE_SERVICE_ROLE_KEY yang otomatis memiliki akses penuh.
 ALTER TABLE public.sorot_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sorot_tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sorot_traffic ENABLE ROW LEVEL SECURITY;

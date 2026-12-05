@@ -2424,6 +2424,23 @@
         updateAuthUI();
       }
       await fetchQuotaStatus();
+      trackPageView();
+    }
+
+    function trackPageView() {
+      try {
+        fetch('/api/track', {
+          method: 'POST',
+          credentials: 'same-origin',
+          keepalive: true,
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            event_type: 'page_view',
+            path: window.location.pathname || '/',
+            referrer: document.referrer || ''
+          })
+        }).catch(() => {});
+      } catch (e) {}
     }
 
     function openQuotaModal(quotaData) {

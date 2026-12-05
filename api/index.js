@@ -533,12 +533,29 @@ const ADMIN_LOCKOUT_MS = 15 * 60 * 1000;
 const adminAuthAttempts = new Map();
 
 function getClientIpForAdminLock(req) {
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (cfIp) return String(cfIp).trim();
   const forwarded = req.headers['x-forwarded-for'];
   if (forwarded) {
     const firstIp = String(forwarded).split(',')[0].trim();
     if (firstIp) return firstIp;
   }
   return req.socket?.remoteAddress || 'unknown';
+}
+
+function extractTrafficMeta(req) {
+  const ua = String(req.headers['user-agent'] || '');
+  const isBot = /(bot|crawler|spider|uptimerobot|pingdom|cron-job|curl|wget|headless)/i.test(ua);
+  const isMobile = /(mobi|android|iphone|ipad|ipod)/i.test(ua);
+  const country = String(req.headers['cf-ipcountry'] || '').trim().toUpperCase();
+  const referrer = String(req.headers['referer'] || req.headers['referrer'] || '').trim();
+  return {
+    ip: getClientIpForAdminLock(req),
+    country: (country && country !== 'XX') ? country : '',
+    device: isMobile ? 'Mobile' : 'Desktop',
+    referrer,
+    isBot
+  };
 }
 
 function timingSafeMatch(a, b) {
@@ -571,6 +588,29 @@ module.exports = async (req, res) => {
   let body = req.body;
   if (typeof body === 'string') {
     try { body = JSON.parse(body); } catch (e) { body = {}; }
+  }
+
+  // --- Public Traffic Page-View Beacon (/api/track) ---
+  if (parsed.pathname === '/api/track' && req.method === 'POST') {
+    const meta = extractTrafficMeta(req);
+    if (!meta.isBot) {
+      const sessionUser = auth.extractSessionFromRequest(req);
+      const fp = getClientFingerprint(req);
+      const actor = sessionUser?.email || `guest:${fp}`;
+      const allowedEvent = body?.event_type === 'page_view' ? 'page_view' : 'page_view';
+      db.logTraffic({
+        event_type: allowedEvent,
+        actor,
+        path: String(body?.path || '/').slice(0, 120),
+        ip: meta.ip,
+        country: meta.country,
+        device: meta.device,
+        referrer: String(body?.referrer || meta.referrer || '').slice(0, 300),
+        items_count: 1,
+        status: 'ok'
+      }).catch(() => {});
+    }
+    return res.status(200).json({ ok: true });
   }
 
   // --- Public Auth Endpoints (/api/auth/*) ---
@@ -618,6 +658,17 @@ module.exports = async (req, res) => {
         sub: dbUser.google_sub || ''
       });
       auth.setSessionCookie(res, req, sessionToken);
+      const meta = extractTrafficMeta(req);
+      db.logTraffic({
+        event_type: 'auth_register',
+        actor: dbUser.email,
+        path: '/register',
+        ip: meta.ip,
+        country: meta.country,
+        device: meta.device,
+        items_count: 1,
+        status: 'ok'
+      }).catch(() => {});
 
       return res.status(200).json({
         ok: true,
@@ -668,6 +719,17 @@ module.exports = async (req, res) => {
         sub: dbUser.google_sub || ''
       });
       auth.setSessionCookie(res, req, sessionToken);
+      const meta = extractTrafficMeta(req);
+      db.logTraffic({
+        event_type: 'auth_login',
+        actor: dbUser.email,
+        path: '/login',
+        ip: meta.ip,
+        country: meta.country,
+        device: meta.device,
+        items_count: 1,
+        status: 'ok'
+      }).catch(() => {});
 
       return res.status(200).json({
         ok: true,
@@ -719,6 +781,17 @@ module.exports = async (req, res) => {
 
       const sessionToken = auth.signSessionToken(googleProfile);
       auth.setSessionCookie(res, req, sessionToken);
+      const meta = extractTrafficMeta(req);
+      db.logTraffic({
+        event_type: 'auth_login',
+        actor: googleProfile.email,
+        path: '/google-login',
+        ip: meta.ip,
+        country: meta.country,
+        device: meta.device,
+        items_count: 1,
+        status: 'ok'
+      }).catch(() => {});
 
       return res.status(200).json({
         ok: true,
@@ -1027,6 +1100,17 @@ module.exports = async (req, res) => {
       }
     }
 
+    // 9. Traffic & Usage Analytics (/api/admin/traffic)
+    if (parsed.pathname === '/api/admin/traffic' && req.method === 'GET') {
+      try {
+        const days = parseInt(parsed.searchParams.get('days') || '7', 10) || 7;
+        const analytics = await db.getTrafficAnalytics(days);
+        return res.status(200).json({ ok: true, ...analytics });
+      } catch (err) {
+        return res.status(500).json({ ok: false, error: err.message });
+      }
+    }
+
     return res.status(404).json({ error: 'Admin route not found' });
   }
 
@@ -1102,11 +1186,23 @@ module.exports = async (req, res) => {
     res.setHeader('X-Sorot-Quota-Remaining', quotaUsage.isUnlimited ? 'unlimited' : quotaUsage.remaining);
     res.setHeader('X-Sorot-Quota-Max', quotaUsage.isUnlimited ? 'unlimited' : quotaUsage.max);
 
-    const actorLabel = ctx.user?.email || ctx.fp || 'anonymous';
+    const actorLabel = ctx.user?.email || (ctx.fp ? `guest:${ctx.fp}` : 'anonymous');
+    const trafficMeta = extractTrafficMeta(req);
+    const reqStartMs = Date.now();
 
     // Handle profile extraction mode
     if (body?.username) {
       if (quotaUsage.isExceeded) {
+        db.logTraffic({
+          event_type: 'scrape_profile',
+          actor: actorLabel,
+          path: `/@${String(body.username).replace(/@+/g, '')}`,
+          ip: trafficMeta.ip,
+          country: trafficMeta.country,
+          device: trafficMeta.device,
+          items_count: 0,
+          status: 'quota_exceeded'
+        }).catch(() => {});
         return res.status(429).json({
           error: "QUOTA_EXCEEDED",
           title: "You're an Amazing Runner, Slow Down or Contact Us",
@@ -1120,6 +1216,17 @@ module.exports = async (req, res) => {
       if (profileResult && typeof profileResult === 'object') {
         delete profileResult._poolMeta;
       }
+      db.logTraffic({
+        event_type: 'scrape_profile',
+        actor: actorLabel,
+        path: `/@${String(body.username).replace(/@+/g, '')}`,
+        ip: trafficMeta.ip,
+        country: trafficMeta.country,
+        device: trafficMeta.device,
+        items_count: Array.isArray(profileResult?.videoItems) ? profileResult.videoItems.length : 0,
+        status: profileResult?.error ? 'error' : 'ok',
+        duration_ms: Date.now() - reqStartMs
+      }).catch(() => {});
       return res.status(200).json(profileResult);
     }
 
@@ -1133,6 +1240,17 @@ module.exports = async (req, res) => {
     const quotaCheck = checkContextQuotaAllowed(ctx, cleanedUrls.length);
 
     if (!quotaCheck.allowed) {
+      db.logTraffic({
+        event_type: 'scrape_urls',
+        actor: actorLabel,
+        path: '/api',
+        ip: trafficMeta.ip,
+        country: trafficMeta.country,
+        device: trafficMeta.device,
+        items_count: cleanedUrls.length,
+        status: quotaCheck.reason === 'USER_BLOCKED' ? 'blocked' : 'quota_exceeded'
+      }).catch(() => {});
+
       if (quotaCheck.reason === 'USER_BLOCKED') {
         return res.status(403).json({
           error: "USER_BLOCKED",
@@ -1164,6 +1282,18 @@ module.exports = async (req, res) => {
     res.setHeader('X-Sorot-Quota-Used', updatedQuota.used);
     res.setHeader('X-Sorot-Quota-Remaining', updatedQuota.isUnlimited ? 'unlimited' : updatedQuota.remaining);
     console.log(`[Limiter] Actor ${actorLabel} consumed ${cleanedUrls.length} links. Total: ${updatedQuota.used}/${updatedQuota.isUnlimited ? 'UNLIMITED' : updatedQuota.max}`);
+
+    db.logTraffic({
+      event_type: 'scrape_urls',
+      actor: actorLabel,
+      path: '/api',
+      ip: trafficMeta.ip,
+      country: trafficMeta.country,
+      device: trafficMeta.device,
+      items_count: cleanedUrls.length,
+      status: 'ok',
+      duration_ms: Date.now() - reqStartMs
+    }).catch(() => {});
 
     // Sanitize results: strip internal node and worker credentials before sending to client
     const sanitizedResults = results.map(item => {
