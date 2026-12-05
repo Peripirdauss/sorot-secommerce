@@ -217,8 +217,8 @@ class SupabaseDB {
 
   async adminUpsertUser({ email, name, quota_max, is_unlimited, is_blocked, quota_used, notes }) {
     const cleanEmail = String(email || '').trim().toLowerCase();
-    if (!cleanEmail || !cleanEmail.includes('@')) {
-      throw new Error('Format email tidak valid');
+    if (!cleanEmail || (!cleanEmail.includes('@') && !cleanEmail.startsWith('guest:'))) {
+      throw new Error('Format email atau ID guest tidak valid');
     }
 
     const existing = await this.getUser(cleanEmail);
@@ -284,6 +284,72 @@ class SupabaseDB {
     );
 
     return Array.isArray(updated) && updated[0] ? updated[0] : { ...user, quota_used: newUsed };
+  }
+
+  async incrementGuestQuota(fingerprint, count = 1, meta = {}) {
+    const cleanFp = String(fingerprint || 'anonymous').trim().toLowerCase();
+    const guestKey = cleanFp.startsWith('guest:') ? cleanFp : `guest:${cleanFp}`;
+    const addCount = Math.max(0, parseInt(count, 10) || 0);
+    const nowIso = new Date().toISOString();
+    const ipNote = meta.ip ? `IP: ${meta.ip}` : '';
+
+    const existing = await this.getUser(guestKey);
+    if (existing) {
+      const newUsed = (existing.quota_used || 0) + addCount;
+      const patch = {
+        quota_used: newUsed,
+        last_seen: nowIso
+      };
+      if (ipNote && !String(existing.notes || '').includes(ipNote)) {
+        patch.notes = existing.notes ? `${existing.notes} | ${ipNote}` : ipNote;
+      }
+      const updated = await this.request(
+        `sorot_users?email=eq.${encodeURIComponent(guestKey)}`,
+        {
+          method: 'PATCH',
+          headers: { Prefer: 'return=representation' },
+          body: patch
+        }
+      );
+      const row = Array.isArray(updated) && updated[0] ? updated[0] : { ...existing, ...patch };
+      return { ...row, email: row.email || guestKey };
+    }
+
+    const shortLabel = cleanFp.replace(/^guest:/, '').slice(0, 14);
+    const basePayload = {
+      email: guestKey,
+      name: `Anonymous (${shortLabel || 'visitor'})`,
+      picture: '',
+      google_sub: '',
+      quota_used: addCount,
+      quota_max: 50,
+      is_unlimited: false,
+      is_blocked: false,
+      notes: ipNote,
+      first_seen: nowIso,
+      last_seen: nowIso
+    };
+
+    try {
+      const created = await this.request('sorot_users', {
+        method: 'POST',
+        headers: { Prefer: 'return=representation' },
+        body: { ...basePayload, auth_provider: 'guest' }
+      });
+      const row = Array.isArray(created) && created[0] ? created[0] : basePayload;
+      return { ...row, email: row.email || guestKey };
+    } catch (e) {
+      if (/auth_provider/i.test(e.message)) {
+        const created = await this.request('sorot_users', {
+          method: 'POST',
+          headers: { Prefer: 'return=representation' },
+          body: basePayload
+        });
+        const row = Array.isArray(created) && created[0] ? created[0] : basePayload;
+        return { ...row, email: row.email || guestKey };
+      }
+      throw e;
+    }
   }
 
   async resetUserQuota(email) {

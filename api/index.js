@@ -425,12 +425,53 @@ async function resolveUserContext(req) {
   }
 
   const fp = getClientFingerprint(req);
+  const clientIp = getClientIpForAdminLock(req);
+  const guestKey = `guest:${fp.toLowerCase()}`;
+
+  if (db.isConfigured()) {
+    try {
+      const guestRecord = await db.getUser(guestKey);
+      if (guestRecord) {
+        return {
+          mode: 'supabase_guest',
+          authenticated: false,
+          loginRequired: false,
+          fp,
+          guestKey,
+          clientIp,
+          user: guestRecord,
+          quota: formatSupabaseQuota(guestRecord)
+        };
+      }
+      const localUsage = limiter.getUsage(fp);
+      return {
+        mode: 'supabase_guest',
+        authenticated: false,
+        loginRequired: false,
+        fp,
+        guestKey,
+        clientIp,
+        user: null,
+        quota: {
+          ...localUsage,
+          email: guestKey,
+          name: `Anonymous (${fp.slice(0, 12)})`,
+          isUnlimited: false,
+          isBlocked: false
+        }
+      };
+    } catch (dbErr) {
+      console.warn('[Quota] Supabase guest lookup failed, falling back to local limiter:', dbErr.message);
+    }
+  }
+
   const usage = limiter.getUsage(fp);
   return {
     mode: 'fingerprint',
     authenticated: false,
     loginRequired: false,
     fp,
+    clientIp,
     user: null,
     quota: {
       ...usage,
@@ -462,6 +503,15 @@ async function consumeContextQuota(ctx, count = 1) {
   if (ctx.mode === 'supabase' && ctx.user?.email) {
     const updated = await db.incrementUserQuota(ctx.user.email, count);
     return updated ? formatSupabaseQuota(updated) : ctx.quota;
+  }
+  if (ctx.mode === 'supabase_guest' && ctx.fp) {
+    try {
+      const updated = await db.incrementGuestQuota(ctx.fp, count, { ip: ctx.clientIp });
+      limiter.consume(ctx.fp, count);
+      return updated ? formatSupabaseQuota(updated) : ctx.quota;
+    } catch (dbErr) {
+      console.warn('[Quota] Failed saving guest usage to Supabase:', dbErr.message);
+    }
   }
   if (ctx.fp) {
     const usage = limiter.consume(ctx.fp, count);
@@ -867,14 +917,42 @@ module.exports = async (req, res) => {
       }
     }
 
-    // 8. Manage Google Users via Supabase (/api/admin/users)
+    // 8. Manage All Users (Google, Email, and Anonymous Guests) via Supabase (/api/admin/users)
     if (parsed.pathname === '/api/admin/users' && req.method === 'GET') {
       if (!db.isConfigured()) {
-        return res.status(200).json({ ok: true, supabaseConnected: false, users: [] });
+        const localGuests = limiter.getAllStats().map(g => ({
+          email: `guest:${g.fingerprint}`,
+          name: `Anonymous (${String(g.fingerprint || '').slice(0, 14)})`,
+          auth_provider: 'guest',
+          quota_used: g.used || 0,
+          quota_max: 50,
+          is_unlimited: false,
+          is_blocked: false,
+          notes: 'Lokal (belum terhubung Supabase)',
+          first_seen: g.firstSeen,
+          last_seen: g.lastSeen
+        }));
+        return res.status(200).json({ ok: true, supabaseConnected: false, users: localGuests });
       }
       try {
-        const users = await db.listUsers();
-        return res.status(200).json({ ok: true, supabaseConnected: true, users });
+        const dbUsers = await db.listUsers();
+        const existingKeys = new Set(dbUsers.map(u => String(u.email || '').toLowerCase()));
+        const localOnlyGuests = limiter.getAllStats()
+          .filter(g => !existingKeys.has(`guest:${String(g.fingerprint || '').toLowerCase()}`))
+          .map(g => ({
+            email: `guest:${g.fingerprint}`,
+            name: `Anonymous (${String(g.fingerprint || '').slice(0, 14)})`,
+            auth_provider: 'guest',
+            quota_used: g.used || 0,
+            quota_max: 50,
+            is_unlimited: false,
+            is_blocked: false,
+            notes: 'Lokal sesi saat ini',
+            first_seen: g.firstSeen,
+            last_seen: g.lastSeen
+          }));
+        const allUsers = [...dbUsers, ...localOnlyGuests];
+        return res.status(200).json({ ok: true, supabaseConnected: true, users: allUsers });
       } catch (err) {
         return res.status(500).json({ ok: false, error: err.message });
       }
@@ -886,8 +964,8 @@ module.exports = async (req, res) => {
       }
       try {
         const email = (body?.email || '').trim().toLowerCase();
-        if (!email || !email.includes('@')) {
-          return res.status(400).json({ ok: false, error: 'Email Google tidak valid' });
+        if (!email || (!email.includes('@') && !email.startsWith('guest:'))) {
+          return res.status(400).json({ ok: false, error: 'Email atau ID guest tidak valid' });
         }
         const user = await db.adminUpsertUser({
           email,
@@ -911,32 +989,34 @@ module.exports = async (req, res) => {
     }
 
     if (parsed.pathname === '/api/admin/users' && req.method === 'DELETE') {
-      if (!db.isConfigured()) {
-        return res.status(400).json({ ok: false, error: 'Supabase belum dikonfigurasi.' });
-      }
       try {
         const email = (body?.email || '').trim().toLowerCase();
-        if (!email) return res.status(400).json({ ok: false, error: 'Email wajib diisi' });
-        await db.deleteUser(email);
-        const users = await db.listUsers();
-        return res.status(200).json({ ok: true, message: `User ${email} dihapus`, users });
+        if (!email) return res.status(400).json({ ok: false, error: 'Email atau ID guest wajib diisi' });
+        if (email.startsWith('guest:')) {
+          limiter.reset(email.slice(6));
+        }
+        if (db.isConfigured()) {
+          await db.deleteUser(email);
+          const users = await db.listUsers();
+          return res.status(200).json({ ok: true, message: `User ${email} dihapus`, users });
+        }
+        return res.status(200).json({ ok: true, message: `User ${email} dihapus`, users: [] });
       } catch (err) {
         return res.status(500).json({ ok: false, error: err.message });
       }
     }
 
     if (parsed.pathname === '/api/admin/users/reset' && req.method === 'POST') {
-      if (!db.isConfigured()) {
-        return res.status(400).json({ ok: false, error: 'Supabase belum dikonfigurasi.' });
-      }
       try {
         const email = (body?.email || '').trim().toLowerCase();
         if (email) {
-          await db.resetUserQuota(email);
+          if (email.startsWith('guest:')) limiter.reset(email.slice(6));
+          if (db.isConfigured()) await db.resetUserQuota(email);
         } else {
-          await db.resetAllUserQuotas();
+          limiter.resetAll();
+          if (db.isConfigured()) await db.resetAllUserQuotas();
         }
-        const users = await db.listUsers();
+        const users = db.isConfigured() ? await db.listUsers() : [];
         return res.status(200).json({
           ok: true,
           message: email ? `Kuota untuk ${email} direset ke 0` : 'Semua kuota user direset ke 0',
