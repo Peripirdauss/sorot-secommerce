@@ -1,0 +1,31 @@
+-- Sorot by Secommercs - Supabase PostgreSQL Schema
+-- Jalankan script ini di Supabase Dashboard -> SQL Editor -> New Query
+
+CREATE TABLE IF NOT EXISTS public.sorot_users (
+  email TEXT PRIMARY KEY,
+  name TEXT DEFAULT '',
+  picture TEXT DEFAULT '',
+  google_sub TEXT DEFAULT '',
+  quota_used INTEGER NOT NULL DEFAULT 0,
+  quota_max INTEGER NOT NULL DEFAULT 50,
+  is_unlimited BOOLEAN NOT NULL DEFAULT FALSE,
+  is_blocked BOOLEAN NOT NULL DEFAULT FALSE,
+  notes TEXT DEFAULT '',
+  first_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.sorot_tokens (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT 'Akun Browserless',
+  token TEXT NOT NULL UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Index untuk sorting user terbaru di dashboard admin
+CREATE INDEX IF NOT EXISTS idx_sorot_users_last_seen ON public.sorot_users (last_seen DESC);
+
+-- Aktifkan RLS (Row Level Security) agar tabel aman dari akses langsung browser publik.
+-- Backend Node.js menggunakan SUPABASE_SERVICE_ROLE_KEY yang otomatis memiliki akses penuh.
+ALTER TABLE public.sorot_users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sorot_tokens ENABLE ROW LEVEL SECURITY;

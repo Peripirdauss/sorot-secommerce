@@ -8,6 +8,8 @@ if (process.env.NODE_ENV !== "production") {
 
 const pool = require("./pool");
 const limiter = require("./limiter");
+const db = require("./db");
+const auth = require("./auth");
 
 // Helper to determine client fingerprint
 function getClientFingerprint(req) {
@@ -350,20 +352,221 @@ async function getTikTokUserVideos(username) {
   }
 }
 
+function formatSupabaseQuota(userRecord) {
+  const used = userRecord.quota_used || 0;
+  const max = userRecord.quota_max ?? 50;
+  const isUnlimited = Boolean(userRecord.is_unlimited);
+  const isBlocked = Boolean(userRecord.is_blocked);
+  const remaining = isUnlimited ? 999999 : Math.max(0, max - used);
+  const isExceeded = !isUnlimited && used >= max;
+
+  return {
+    email: userRecord.email,
+    name: userRecord.name || '',
+    picture: userRecord.picture || '',
+    used,
+    max,
+    remaining,
+    isUnlimited,
+    isBlocked,
+    isExceeded
+  };
+}
+
+async function resolveUserContext(req) {
+  const sessionUser = auth.extractSessionFromRequest(req);
+  if (sessionUser && sessionUser.email) {
+    if (db.isConfigured()) {
+      let userRecord = await db.getUser(sessionUser.email);
+      if (!userRecord) {
+        userRecord = await db.upsertUserOnLogin(sessionUser);
+      }
+      return {
+        mode: 'supabase',
+        authenticated: true,
+        loginRequired: false,
+        user: userRecord,
+        quota: formatSupabaseQuota(userRecord)
+      };
+    }
+
+    const key = `google:${sessionUser.email}`;
+    const usage = limiter.getUsage(key);
+    return {
+      mode: 'local_google',
+      authenticated: true,
+      loginRequired: false,
+      fp: key,
+      user: sessionUser,
+      quota: {
+        ...usage,
+        email: sessionUser.email,
+        name: sessionUser.name || '',
+        picture: sessionUser.picture || '',
+        isUnlimited: false,
+        isBlocked: false
+      }
+    };
+  }
+
+  if (auth.isLoginRequired()) {
+    return {
+      mode: 'unauthenticated',
+      authenticated: false,
+      loginRequired: true,
+      user: null,
+      quota: null
+    };
+  }
+
+  const fp = getClientFingerprint(req);
+  const usage = limiter.getUsage(fp);
+  return {
+    mode: 'fingerprint',
+    authenticated: false,
+    loginRequired: false,
+    fp,
+    user: null,
+    quota: {
+      ...usage,
+      isUnlimited: false,
+      isBlocked: false
+    }
+  };
+}
+
+function checkContextQuotaAllowed(ctx, requestedCount = 1) {
+  if (!ctx.quota) return { allowed: false, reason: 'AUTH_REQUIRED' };
+  if (ctx.quota.isBlocked) {
+    return { allowed: false, reason: 'USER_BLOCKED', quota: ctx.quota };
+  }
+  if (ctx.quota.isUnlimited) {
+    return { allowed: true, quota: ctx.quota };
+  }
+  const { used, max, remaining } = ctx.quota;
+  if (used >= max) {
+    return { allowed: false, reason: 'QUOTA_EXCEEDED', remaining: 0, quota: ctx.quota };
+  }
+  if (used + requestedCount > max) {
+    return { allowed: false, reason: 'PARTIAL_EXCEEDED', remaining, quota: ctx.quota };
+  }
+  return { allowed: true, remaining: max - (used + requestedCount), quota: ctx.quota };
+}
+
+async function consumeContextQuota(ctx, count = 1) {
+  if (ctx.mode === 'supabase' && ctx.user?.email) {
+    const updated = await db.incrementUserQuota(ctx.user.email, count);
+    return updated ? formatSupabaseQuota(updated) : ctx.quota;
+  }
+  if (ctx.fp) {
+    const usage = limiter.consume(ctx.fp, count);
+    return {
+      ...usage,
+      email: ctx.user?.email,
+      name: ctx.user?.name,
+      picture: ctx.user?.picture,
+      isUnlimited: false,
+      isBlocked: false
+    };
+  }
+  return ctx.quota;
+}
+
 // Vercel serverless function & local Node.js handler
 module.exports = async (req, res) => {
   // Enable CORS
   res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
-  res.setHeader('Access-Control-Allow-Headers', 'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version');
+  res.setHeader('Access-Control-Allow-Headers', 'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization, X-Sorot-Fingerprint, x-admin-code');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
+  // Ensure Browserless tokens from Supabase (if configured) are loaded
+  await pool.ensureDbSync();
+
   const rawUrl = req.url || '/api';
   const parsed = new URL(rawUrl, 'http://localhost');
+
+  let body = req.body;
+  if (typeof body === 'string') {
+    try { body = JSON.parse(body); } catch (e) { body = {}; }
+  }
+
+  // --- Public Auth Endpoints (/api/auth/*) ---
+  if (parsed.pathname === '/api/auth/config' && req.method === 'GET') {
+    const ctx = await resolveUserContext(req).catch(() => ({ authenticated: false, user: null, quota: null }));
+    return res.status(200).json({
+      ok: true,
+      googleEnabled: auth.isGoogleAuthEnabled(),
+      googleClientId: auth.getGoogleClientId() || null,
+      loginRequired: auth.isLoginRequired(),
+      supabaseEnabled: db.isConfigured(),
+      authenticated: Boolean(ctx.authenticated),
+      user: ctx.quota || ctx.user || null
+    });
+  }
+
+  if (parsed.pathname === '/api/auth/google' && req.method === 'POST') {
+    try {
+      const credential = body?.credential || body?.idToken;
+      const googleProfile = await auth.verifyGoogleIdToken(credential);
+
+      let userQuota = null;
+      if (db.isConfigured()) {
+        const dbUser = await db.upsertUserOnLogin({
+          email: googleProfile.email,
+          name: googleProfile.name,
+          picture: googleProfile.picture,
+          google_sub: googleProfile.sub
+        });
+        userQuota = formatSupabaseQuota(dbUser);
+      } else {
+        const usage = limiter.getUsage(`google:${googleProfile.email}`);
+        userQuota = {
+          ...usage,
+          email: googleProfile.email,
+          name: googleProfile.name,
+          picture: googleProfile.picture,
+          isUnlimited: false,
+          isBlocked: false
+        };
+      }
+
+      const sessionToken = auth.signSessionToken(googleProfile);
+      auth.setSessionCookie(res, req, sessionToken);
+
+      return res.status(200).json({
+        ok: true,
+        token: sessionToken,
+        user: userQuota
+      });
+    } catch (err) {
+      return res.status(401).json({
+        ok: false,
+        error: err.message || 'Gagal memverifikasi login Google'
+      });
+    }
+  }
+
+  if (parsed.pathname === '/api/auth/logout' && req.method === 'POST') {
+    auth.clearSessionCookie(res, req);
+    return res.status(200).json({ ok: true });
+  }
+
+  if (parsed.pathname === '/api/auth/me' && req.method === 'GET') {
+    try {
+      const ctx = await resolveUserContext(req);
+      if (!ctx.authenticated) {
+        return res.status(200).json({ ok: true, authenticated: false, user: null });
+      }
+      return res.status(200).json({ ok: true, authenticated: true, user: ctx.quota || ctx.user });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  }
 
   // Helper to verify admin passcode
   const checkAdminAuth = () => {
@@ -374,11 +577,6 @@ module.exports = async (req, res) => {
 
   // --- Admin GUI Endpoints (/api/admin/*) ---
   if (parsed.pathname.startsWith('/api/admin')) {
-    let body = req.body;
-    if (typeof body === 'string') {
-      try { body = JSON.parse(body); } catch (e) { body = {}; }
-    }
-
     // 1. Verify Passcode
     if (parsed.pathname === '/api/admin/verify' && req.method === 'POST') {
       const adminCode = (process.env.ADMIN_SECRET_CODE || 'sorotganteng').trim();
@@ -387,6 +585,8 @@ module.exports = async (req, res) => {
         return res.status(200).json({
           ok: true,
           message: 'Akses admin berhasil diverifikasi',
+          supabaseConnected: db.isConfigured(),
+          googleAuthEnabled: auth.isGoogleAuthEnabled(),
           ...pool.getStatus(true)
         });
       }
@@ -405,6 +605,8 @@ module.exports = async (req, res) => {
     if (parsed.pathname === '/api/admin/tokens' && req.method === 'GET') {
       return res.status(200).json({
         ok: true,
+        supabaseConnected: db.isConfigured(),
+        googleAuthEnabled: auth.isGoogleAuthEnabled(),
         ...pool.getStatus(true)
       });
     }
@@ -477,12 +679,12 @@ module.exports = async (req, res) => {
       return res.status(200).json(testResult);
     }
 
-    // 6. View Quotas list
+    // 6. View Quotas list (local fingerprints)
     if (parsed.pathname === '/api/admin/quotas' && req.method === 'GET') {
       return res.status(200).json({ ok: true, quotas: limiter.getAllStats() });
     }
 
-    // 7. Reset Quotas
+    // 7. Reset Quotas (local fingerprints)
     if (parsed.pathname === '/api/admin/quotas/reset' && req.method === 'POST') {
       const targetFp = body?.fingerprint;
       if (targetFp) {
@@ -494,22 +696,106 @@ module.exports = async (req, res) => {
       }
     }
 
+    // 8. Manage Google Users via Supabase (/api/admin/users)
+    if (parsed.pathname === '/api/admin/users' && req.method === 'GET') {
+      if (!db.isConfigured()) {
+        return res.status(200).json({ ok: true, supabaseConnected: false, users: [] });
+      }
+      try {
+        const users = await db.listUsers();
+        return res.status(200).json({ ok: true, supabaseConnected: true, users });
+      } catch (err) {
+        return res.status(500).json({ ok: false, error: err.message });
+      }
+    }
+
+    if (parsed.pathname === '/api/admin/users' && (req.method === 'POST' || req.method === 'PATCH')) {
+      if (!db.isConfigured()) {
+        return res.status(400).json({ ok: false, error: 'Supabase belum dikonfigurasi di environment server.' });
+      }
+      try {
+        const email = (body?.email || '').trim().toLowerCase();
+        if (!email || !email.includes('@')) {
+          return res.status(400).json({ ok: false, error: 'Email Google tidak valid' });
+        }
+        const user = await db.adminUpsertUser({
+          email,
+          name: body?.name,
+          quota_max: body?.quota_max,
+          is_unlimited: body?.is_unlimited,
+          is_blocked: body?.is_blocked,
+          quota_used: body?.quota_used,
+          notes: body?.notes
+        });
+        const users = await db.listUsers();
+        return res.status(200).json({
+          ok: true,
+          message: `Pengaturan untuk ${email} berhasil diperbarui`,
+          user,
+          users
+        });
+      } catch (err) {
+        return res.status(500).json({ ok: false, error: err.message });
+      }
+    }
+
+    if (parsed.pathname === '/api/admin/users' && req.method === 'DELETE') {
+      if (!db.isConfigured()) {
+        return res.status(400).json({ ok: false, error: 'Supabase belum dikonfigurasi.' });
+      }
+      try {
+        const email = (body?.email || '').trim().toLowerCase();
+        if (!email) return res.status(400).json({ ok: false, error: 'Email wajib diisi' });
+        await db.deleteUser(email);
+        const users = await db.listUsers();
+        return res.status(200).json({ ok: true, message: `User ${email} dihapus`, users });
+      } catch (err) {
+        return res.status(500).json({ ok: false, error: err.message });
+      }
+    }
+
+    if (parsed.pathname === '/api/admin/users/reset' && req.method === 'POST') {
+      if (!db.isConfigured()) {
+        return res.status(400).json({ ok: false, error: 'Supabase belum dikonfigurasi.' });
+      }
+      try {
+        const email = (body?.email || '').trim().toLowerCase();
+        if (email) {
+          await db.resetUserQuota(email);
+        } else {
+          await db.resetAllUserQuotas();
+        }
+        const users = await db.listUsers();
+        return res.status(200).json({
+          ok: true,
+          message: email ? `Kuota untuk ${email} direset ke 0` : 'Semua kuota user direset ke 0',
+          users
+        });
+      } catch (err) {
+        return res.status(500).json({ ok: false, error: err.message });
+      }
+    }
+
     return res.status(404).json({ error: 'Admin route not found' });
   }
 
   // Quota status inspection endpoint (/api/quota)
   if (req.method === 'GET' && (parsed.pathname === '/api/quota' || parsed.searchParams.has('quota'))) {
-    const fp = getClientFingerprint(req);
-    return res.status(200).json({
-      ok: true,
-      ...limiter.getUsage(fp)
-    });
+    try {
+      const ctx = await resolveUserContext(req);
+      return res.status(200).json({
+        ok: true,
+        authenticated: ctx.authenticated,
+        loginRequired: ctx.loginRequired,
+        ...(ctx.quota || { used: 0, max: 50, remaining: 50, isUnlimited: false, isBlocked: false, isExceeded: false })
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
   }
 
-  // Diagnostic, Health & Pool Inspection endpoint
+  // Diagnostic, Health & Supabase Keepalive endpoint
   if (req.method === 'GET') {
-    const rawUrl = req.url || '/api';
-    const parsed = new URL(rawUrl, 'http://localhost');
     const isReload = parsed.pathname.includes('/reload') || parsed.searchParams.has('reload');
 
     if (isReload) {
@@ -517,14 +803,19 @@ module.exports = async (req, res) => {
         require('dotenv').config({ override: true });
       }
       pool.loadTokens();
+      pool._dbSynced = false;
+      await pool.ensureDbSync();
     }
+
+    const dbStatus = await db.ping();
 
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('X-Sorot-Engine', 'sorot-engine');
     return res.status(200).json({
       status: 'healthy',
       engine: 'sorot-engine',
-      reloaded: isReload
+      reloaded: isReload,
+      supabase: dbStatus
     });
   }
 
@@ -537,21 +828,30 @@ module.exports = async (req, res) => {
 
     res.setHeader('X-Sorot-Engine', 'sorot-engine');
 
-    let body = req.body;
-    if (typeof body === 'string') {
-      try {
-        body = JSON.parse(body);
-      } catch (e) {
-        body = {};
-      }
+    const ctx = await resolveUserContext(req);
+    if (ctx.loginRequired && !ctx.authenticated) {
+      return res.status(401).json({
+        error: "AUTH_REQUIRED",
+        title: "Login dengan Google Diperlukan",
+        message: "Silakan login menggunakan akun Google terlebih dahulu untuk menjalankan analitik video TikTok."
+      });
     }
 
-    const fp = getClientFingerprint(req);
-    const quotaUsage = limiter.getUsage(fp);
+    const quotaUsage = ctx.quota;
+    if (quotaUsage?.isBlocked) {
+      return res.status(403).json({
+        error: "USER_BLOCKED",
+        title: "Akses Akun Dibatasi",
+        message: "Akun Anda sedang dibatasi oleh administrator. Silakan hubungi tim Secommercs untuk mengaktifkan kembali akses.",
+        quota: quotaUsage
+      });
+    }
 
     res.setHeader('X-Sorot-Quota-Used', quotaUsage.used);
-    res.setHeader('X-Sorot-Quota-Remaining', quotaUsage.remaining);
-    res.setHeader('X-Sorot-Quota-Max', quotaUsage.max);
+    res.setHeader('X-Sorot-Quota-Remaining', quotaUsage.isUnlimited ? 'unlimited' : quotaUsage.remaining);
+    res.setHeader('X-Sorot-Quota-Max', quotaUsage.isUnlimited ? 'unlimited' : quotaUsage.max);
+
+    const actorLabel = ctx.user?.email || ctx.fp || 'anonymous';
 
     // Handle profile extraction mode
     if (body?.username) {
@@ -559,12 +859,12 @@ module.exports = async (req, res) => {
         return res.status(429).json({
           error: "QUOTA_EXCEEDED",
           title: "You're an Amazing Runner, Slow Down or Contact Us",
-          message: "You have completed your 50-video analysis limit in this session. Your creative pace is remarkable! To protect server resources and maintain zero-latency intelligence, please pause or contact our team for enterprise unlimited access.",
+          message: `You have completed your ${quotaUsage.max}-video analysis limit. Your creative pace is remarkable! To protect server resources and maintain zero-latency intelligence, please pause or contact our team for unlimited access.`,
           quota: quotaUsage
         });
       }
 
-      console.log(`Profile extraction requested for: ${body.username} [User: ${fp}]`);
+      console.log(`Profile extraction requested for: ${body.username} [User: ${actorLabel}]`);
       const profileResult = await getTikTokUserVideos(body.username);
       if (profileResult && typeof profileResult === 'object') {
         delete profileResult._poolMeta;
@@ -579,31 +879,40 @@ module.exports = async (req, res) => {
     }
 
     const cleanedUrls = urls.map(normalizeTikTokUrl).filter(u => u.length > 0);
-    const quotaCheck = limiter.checkCanConsume(fp, cleanedUrls.length);
+    const quotaCheck = checkContextQuotaAllowed(ctx, cleanedUrls.length);
 
     if (!quotaCheck.allowed) {
+      if (quotaCheck.reason === 'USER_BLOCKED') {
+        return res.status(403).json({
+          error: "USER_BLOCKED",
+          title: "Akses Akun Dibatasi",
+          message: "Akun Anda sedang dibatasi oleh administrator. Silakan hubungi tim Secommercs.",
+          quota: quotaUsage
+        });
+      }
+
       const isCapped = quotaUsage.used >= quotaUsage.max;
       return res.status(429).json({
         error: "QUOTA_EXCEEDED",
         title: "You're an Amazing Runner, Slow Down or Contact Us",
         message: isCapped
-          ? "You have analyzed 50 out of 50 links in this session! Your momentum is extraordinary. Please slow down and let these insights settle, or contact our team to unlock unlimited enterprise pipelines."
-          : `You have ${quotaCheck.remaining} link slot(s) remaining in your session quota of 50, but submitted a batch of ${cleanedUrls.length} links. Please submit ${quotaCheck.remaining} or fewer links, or contact our team to unlock unlimited runs.`,
+          ? `You have analyzed ${quotaUsage.used} out of ${quotaUsage.max} links! Your momentum is extraordinary. Please slow down and let these insights settle, or contact our team to unlock unlimited enterprise pipelines.`
+          : `You have ${quotaCheck.remaining} link slot(s) remaining in your quota of ${quotaUsage.max}, but submitted a batch of ${cleanedUrls.length} links. Please submit ${quotaCheck.remaining} or fewer links, or contact our team to unlock unlimited runs.`,
         quota: quotaUsage
       });
     }
 
-    console.log(`Processing ${cleanedUrls.length} URL(s) across Browserless pool for [${fp}]:`, cleanedUrls);
+    console.log(`Processing ${cleanedUrls.length} URL(s) across Browserless pool for [${actorLabel}]:`, cleanedUrls);
 
     // Concurrently process across pool with round-robin distribution
     const results = await Promise.all(cleanedUrls.map(getTikTokData));
     console.log('Results processed successfully via Browserless pool');
 
-    // Increment links consumed by this fingerprint
-    const updatedQuota = limiter.consume(fp, cleanedUrls.length);
+    // Increment links consumed
+    const updatedQuota = await consumeContextQuota(ctx, cleanedUrls.length);
     res.setHeader('X-Sorot-Quota-Used', updatedQuota.used);
-    res.setHeader('X-Sorot-Quota-Remaining', updatedQuota.remaining);
-    console.log(`[Limiter] Fingerprint ${fp} consumed ${cleanedUrls.length} links. Session Total: ${updatedQuota.used}/${updatedQuota.max}`);
+    res.setHeader('X-Sorot-Quota-Remaining', updatedQuota.isUnlimited ? 'unlimited' : updatedQuota.remaining);
+    console.log(`[Limiter] Actor ${actorLabel} consumed ${cleanedUrls.length} links. Total: ${updatedQuota.used}/${updatedQuota.isUnlimited ? 'UNLIMITED' : updatedQuota.max}`);
 
     // Sanitize results: strip internal node and worker credentials before sending to client
     const sanitizedResults = results.map(item => {

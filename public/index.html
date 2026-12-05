@@ -22,6 +22,14 @@
         <span class="brand-tagline">See the Pattern Behind Every Content.</span>
       </a>
       <div class="nav-actions">
+        <div id="authNavContainer" style="display: none; align-items: center; gap: var(--space-xs);">
+          <div id="googleHeaderBtn"></div>
+          <div id="userChip" style="display: none; align-items: center; gap: 8px; padding: 4px 10px; border-radius: var(--radius-pill); border: var(--rule-hair) solid var(--color-rule-2); background: var(--color-paper-2);">
+            <img id="userAvatarImg" src="/brand/sorot-icon.png" alt="User" style="width: 22px; height: 22px; border-radius: 50%; object-fit: cover;">
+            <span id="userNameText" style="font-size: var(--text-xs); font-weight: 600; color: var(--color-ink); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"></span>
+            <button type="button" class="btn btn-sm" id="logoutUserBtn" style="padding: 2px 8px; font-size: 11px;">Logout</button>
+          </div>
+        </div>
         <button type="button" class="btn" id="exportBtn">Export XLSX</button>
         <button type="button" class="btn" id="analyzeTriggerBtn">Focus Ingest Input</button>
       </div>
@@ -430,6 +438,28 @@
             Review Current 50 Insights
           </button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Google Sign-In Required Modal -->
+  <div class="modal-backdrop" id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginModalHeading" style="display: none;">
+    <div class="modal-dialog" style="max-width: 460px; text-align: center;">
+      <div class="modal-header" style="justify-content: center; border-bottom: none; padding-bottom: 0;">
+        <div style="width: 52px; height: 52px; border-radius: var(--radius-card); background: var(--color-accent-wash); border: var(--rule-hair) solid var(--color-accent); display: flex; align-items: center; justify-content: center; margin: 0 auto var(--space-xs);">
+          <img src="/brand/sorot-icon.png" alt="Sorot Sign In" style="width: 30px; height: 30px; object-fit: contain;">
+        </div>
+      </div>
+      <div class="modal-body" style="padding-top: var(--space-xs);">
+        <h3 class="panel-title" id="loginModalHeading" style="font-family: var(--font-display); font-size: var(--text-xl); font-weight: 700; color: var(--color-ink); margin-bottom: var(--space-xs);">
+          Masuk dengan Akun Google
+        </h3>
+        <p style="font-size: var(--text-sm); color: var(--color-muted); line-height: 1.55; margin-bottom: var(--space-md);">
+          Login gratis dengan akun Google Anda untuk mulai menganalisis video TikTok, menyimpan kuota akun, dan membuka akses penuh Sorot.
+        </p>
+        <div id="loginModalAlert" class="scrape-notice notice-error" style="display: none; margin-bottom: var(--space-md); text-align: left;"></div>
+        <div id="googleModalBtn" style="display: flex; justify-content: center; margin-bottom: var(--space-md); min-height: 44px;"></div>
+        <button type="button" class="btn btn-sm" id="closeLoginModalBtn">Nanti Saja</button>
       </div>
     </div>
   </div>
@@ -1397,10 +1427,21 @@
 
       showNotice(null);
 
-      // Pre-flight check: If quota already exceeded, open modal immediately
-      if (currentQuota && currentQuota.isExceeded) {
+      // Pre-flight checks: Login gate, Blocked status, Quota limit
+      if (authConfig.loginRequired && !currentAuthUser) {
+        openLoginModal();
+        showNotice('Silakan login menggunakan akun Google terlebih dahulu untuk menjalankan analitik.', 'info');
+        return;
+      }
+
+      if (currentQuota && currentQuota.isBlocked) {
+        showNotice('Akun Anda sedang dibatasi oleh admin. Silakan hubungi tim Secommercs.', 'error');
+        return;
+      }
+
+      if (currentQuota && currentQuota.isExceeded && !currentQuota.isUnlimited) {
         openQuotaModal(currentQuota);
-        showNotice("You're an Amazing Runner! Sesi 50 link telah tercapai. Silakan kontak tim kami untuk akses unlimited.", 'info');
+        showNotice(`You're an Amazing Runner! Limit ${currentQuota.max} link telah tercapai. Silakan kontak tim kami untuk akses unlimited.`, 'info');
         return;
       }
 
@@ -1423,12 +1464,23 @@
         try {
           const res = await fetch('/api', {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Sorot-Fingerprint': clientFingerprint
-            },
+            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({ username })
           });
+
+          if (res.status === 401) {
+            const errData = await res.json().catch(() => ({}));
+            openLoginModal(errData.message);
+            showNotice(errData.message || 'Silakan login dengan Google terlebih dahulu.', 'info');
+            return;
+          }
+
+          if (res.status === 403) {
+            const errData = await res.json().catch(() => ({}));
+            showNotice(errData.message || 'Akun Anda sedang dibatasi oleh admin.', 'error');
+            fetchQuotaStatus();
+            return;
+          }
 
           if (res.status === 429) {
             const errData = await res.json().catch(() => ({}));
@@ -1481,12 +1533,21 @@
             runBtn.textContent = `Auditing (${i + 1}/${urls.length})...`;
             const vRes = await fetch('/api', {
               method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-Sorot-Fingerprint': clientFingerprint
-              },
+              headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
               body: JSON.stringify({ urls: [urls[i]] })
             });
+
+            if (vRes.status === 401) {
+              const errData = await vRes.json().catch(() => ({}));
+              openLoginModal(errData.message);
+              break;
+            }
+
+            if (vRes.status === 403) {
+              const errData = await vRes.json().catch(() => ({}));
+              showNotice(errData.message || 'Akun Anda sedang dibatasi oleh admin.', 'error');
+              break;
+            }
 
             if (vRes.status === 429) {
               const errData = await vRes.json().catch(() => ({}));
@@ -1548,12 +1609,21 @@
             try {
               const res = await fetch('/api', {
                 method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'X-Sorot-Fingerprint': clientFingerprint
-                },
+                headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify({ urls: [url] })
               });
+
+              if (res.status === 401) {
+                const errData = await res.json().catch(() => ({}));
+                openLoginModal(errData.message);
+                break;
+              }
+
+              if (res.status === 403) {
+                const errData = await res.json().catch(() => ({}));
+                showNotice(errData.message || 'Akun Anda sedang dibatasi oleh admin.', 'error');
+                break;
+              }
 
               if (res.status === 429) {
                 const errData = await res.json().catch(() => ({}));
@@ -1853,6 +1923,7 @@
         closeModal();
         closeBattleModal();
         closeQuotaModal();
+        closeLoginModal();
       }
     });
 
@@ -1869,7 +1940,15 @@
       if (e.target.id === 'quotaModal') closeQuotaModal();
     });
 
-    let currentQuota = { used: 0, max: 50, remaining: 50, isExceeded: false };
+    document.getElementById('closeLoginModalBtn').addEventListener('click', closeLoginModal);
+    document.getElementById('loginModal').addEventListener('click', (e) => {
+      if (e.target.id === 'loginModal') closeLoginModal();
+    });
+
+    let currentQuota = { used: 0, max: 50, remaining: 50, isExceeded: false, isUnlimited: false, isBlocked: false };
+    let authConfig = { googleEnabled: false, googleClientId: null, loginRequired: false };
+    let currentAuthUser = null;
+    let gisLoaded = false;
 
     function getOrCreateFingerprint() {
       let fp = localStorage.getItem('sorot_fingerprint');
@@ -1882,20 +1961,191 @@
       return fp;
     }
 
+    function getAuthHeaders(extra = {}) {
+      const headers = {
+        'X-Sorot-Fingerprint': getOrCreateFingerprint(),
+        ...extra
+      };
+      const tok = localStorage.getItem('sorot_auth_token');
+      if (tok) {
+        headers['Authorization'] = `Bearer ${tok}`;
+      }
+      return headers;
+    }
+
+    function updateAuthUI() {
+      const container = document.getElementById('authNavContainer');
+      const googleBtnWrap = document.getElementById('googleHeaderBtn');
+      const userChip = document.getElementById('userChip');
+      const avatarImg = document.getElementById('userAvatarImg');
+      const userNameText = document.getElementById('userNameText');
+
+      if (!container) return;
+
+      if (!authConfig.googleEnabled) {
+        container.style.display = 'none';
+        return;
+      }
+
+      container.style.display = 'flex';
+
+      if (currentAuthUser && currentAuthUser.email) {
+        googleBtnWrap.style.display = 'none';
+        userChip.style.display = 'flex';
+        avatarImg.src = currentAuthUser.picture || '/brand/sorot-icon.png';
+        userNameText.textContent = currentAuthUser.name || currentAuthUser.email;
+        userNameText.title = currentAuthUser.email;
+      } else {
+        userChip.style.display = 'none';
+        googleBtnWrap.style.display = 'block';
+      }
+    }
+
+    function openLoginModal(msg) {
+      const modal = document.getElementById('loginModal');
+      const alertBox = document.getElementById('loginModalAlert');
+      if (alertBox) {
+        if (msg) {
+          alertBox.textContent = msg;
+          alertBox.style.display = 'block';
+        } else {
+          alertBox.style.display = 'none';
+        }
+      }
+      if (modal) modal.style.display = 'grid';
+      if (window.google && window.google.accounts && authConfig.googleClientId) {
+        renderGoogleButtons();
+      }
+    }
+
+    function closeLoginModal() {
+      const modal = document.getElementById('loginModal');
+      if (modal) modal.style.display = 'none';
+    }
+
+    function renderGoogleButtons() {
+      if (!window.google || !window.google.accounts || !authConfig.googleClientId) return;
+      const headerTarget = document.getElementById('googleHeaderBtn');
+      const modalTarget = document.getElementById('googleModalBtn');
+      if (headerTarget && headerTarget.childElementCount === 0) {
+        window.google.accounts.id.renderButton(headerTarget, {
+          theme: 'outline',
+          size: 'medium',
+          text: 'signin_with',
+          shape: 'pill'
+        });
+      }
+      if (modalTarget && modalTarget.childElementCount === 0) {
+        window.google.accounts.id.renderButton(modalTarget, {
+          theme: 'filled_blue',
+          size: 'large',
+          text: 'continue_with',
+          shape: 'rectangular',
+          width: 280
+        });
+      }
+    }
+
+    function loadGoogleGisScript() {
+      if (gisLoaded || !authConfig.googleEnabled || !authConfig.googleClientId) return;
+      gisLoaded = true;
+      const script = document.createElement('script');
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.onload = () => {
+        if (window.google && window.google.accounts) {
+          window.google.accounts.id.initialize({
+            client_id: authConfig.googleClientId,
+            callback: handleGoogleCredentialResponse
+          });
+          renderGoogleButtons();
+        }
+      };
+      document.head.appendChild(script);
+    }
+
+    async function handleGoogleCredentialResponse(response) {
+      if (!response || !response.credential) return;
+      const alertBox = document.getElementById('loginModalAlert');
+      if (alertBox) alertBox.style.display = 'none';
+
+      try {
+        const res = await fetch('/api/auth/google', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ credential: response.credential })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || 'Login Google gagal');
+        }
+
+        if (data.token) {
+          localStorage.setItem('sorot_auth_token', data.token);
+        }
+        currentAuthUser = data.user;
+        updateAuthUI();
+        updateQuotaBadge(data.user);
+        closeLoginModal();
+        showNotice(`Selamat datang, ${data.user.name || data.user.email}!`, 'info');
+      } catch (err) {
+        if (alertBox) {
+          alertBox.textContent = err.message;
+          alertBox.style.display = 'block';
+        }
+        showNotice(`Login gagal: ${err.message}`, 'error');
+      }
+    }
+
+    document.getElementById('logoutUserBtn').addEventListener('click', async () => {
+      try {
+        await fetch('/api/auth/logout', { method: 'POST' });
+      } catch (e) {}
+      localStorage.removeItem('sorot_auth_token');
+      currentAuthUser = null;
+      if (window.google && window.google.accounts) {
+        window.google.accounts.id.disableAutoSelect();
+      }
+      updateAuthUI();
+      fetchQuotaStatus();
+      showNotice('Anda telah keluar dari akun Google.', 'info');
+    });
+
     function updateQuotaBadge(quota) {
       if (!quota) return;
       currentQuota = quota;
       const badge = document.getElementById('quotaBadge');
       if (!badge) return;
 
+      if (quota.isBlocked) {
+        badge.className = 'pill-badge pill-underperforming';
+        badge.textContent = 'Akun Dibatasi';
+        badge.title = 'Akses akun dibatasi oleh admin';
+        return;
+      }
+
+      if (quota.isUnlimited) {
+        badge.className = 'pill-badge pill-viral';
+        badge.textContent = `VIP Unlimited (${quota.used || 0} used)`;
+        badge.title = 'Akses VIP Unlimited tanpa batas kuota';
+        return;
+      }
+
       const used = quota.used ?? 0;
       const max = quota.max ?? 50;
+
+      if (authConfig.loginRequired && !currentAuthUser) {
+        badge.className = 'pill-badge pill-standard';
+        badge.textContent = 'Login Google (50 Free)';
+        return;
+      }
 
       badge.textContent = `Quota: ${used}/${max}`;
       if (used >= max) {
         badge.className = 'pill-badge pill-underperforming';
-        badge.textContent = `Quota: ${max}/${max} (Limit)`;
-      } else if (used >= 40) {
+        badge.textContent = `Quota: ${used}/${max} (Limit)`;
+      } else if (max > 0 && used >= Math.floor(max * 0.8)) {
         badge.className = 'pill-badge pill-passive';
       } else {
         badge.className = 'pill-badge pill-standard';
@@ -1905,7 +2155,7 @@
     async function fetchQuotaStatus() {
       try {
         const res = await fetch('/api/quota', {
-          headers: { 'X-Sorot-Fingerprint': getOrCreateFingerprint() }
+          headers: getAuthHeaders()
         });
         if (res.ok) {
           const data = await res.json();
@@ -1916,6 +2166,31 @@
       }
     }
 
+    async function initAuthAndQuota() {
+      try {
+        const res = await fetch('/api/auth/config', { headers: getAuthHeaders() });
+        if (res.ok) {
+          const cfg = await res.json();
+          authConfig = {
+            googleEnabled: Boolean(cfg.googleEnabled),
+            googleClientId: cfg.googleClientId || null,
+            loginRequired: Boolean(cfg.loginRequired)
+          };
+          if (cfg.authenticated && cfg.user) {
+            currentAuthUser = cfg.user;
+            updateQuotaBadge(cfg.user);
+          } else {
+            currentAuthUser = null;
+          }
+          updateAuthUI();
+          loadGoogleGisScript();
+        }
+      } catch (e) {
+        console.warn('Could not load auth config:', e);
+      }
+      await fetchQuotaStatus();
+    }
+
     function openQuotaModal(quotaData) {
       const modal = document.getElementById('quotaModal');
       if (!modal) return;
@@ -1923,6 +2198,13 @@
       const max = quotaData?.max ?? currentQuota.max ?? 50;
       const numEl = document.getElementById('quotaModalUsedNum');
       if (numEl) numEl.textContent = `${used} / ${max}`;
+
+      const contactBtn = document.getElementById('quotaContactBtn');
+      if (contactBtn) {
+        const emailNote = currentAuthUser?.email ? ` (Email: ${currentAuthUser.email})` : '';
+        const waText = `Halo Secommercs, saya sudah mencapai limit ${max} video di Sorot${emailNote} dan ingin upgrade unlimited access`;
+        contactBtn.href = `https://wa.me/?text=${encodeURIComponent(waText)}`;
+      }
       modal.style.display = 'grid';
     }
 
@@ -1933,7 +2215,7 @@
 
     // Initial restore on load: always ensure data is active immediately
     window.addEventListener('DOMContentLoaded', () => {
-      fetchQuotaStatus();
+      initAuthAndQuota();
       const saved = localStorage.getItem('sorotSession') || localStorage.getItem('tiktokSightSession');
       let restored = false;
       if (saved) {

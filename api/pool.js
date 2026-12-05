@@ -1,6 +1,7 @@
 const puppeteer = require("puppeteer");
 const fs = require('fs');
 const path = require('path');
+const db = require("./db");
 
 /**
  * Helper to parse a token string with optional custom account name.
@@ -54,7 +55,43 @@ class BrowserlessPool {
     this.currentIndex = 0;
     this.cooldownMs = options.cooldownMs || 60000; // 60s cooldown when tripped
     this.maxConsecutiveFailures = options.maxConsecutiveFailures || 2;
+    this._dbSynced = false;
     this.loadTokens();
+  }
+
+  /**
+   * Loads persisted Browserless tokens from Supabase (if configured) and merges with env tokens.
+   */
+  async ensureDbSync() {
+    if (this._dbSynced || !db.isConfigured()) return;
+    this._dbSynced = true;
+    try {
+      const dbTokens = await db.listTokens();
+      if (Array.isArray(dbTokens) && dbTokens.length > 0) {
+        const currentByToken = new Map(this.nodes.map(n => [n.token, n]));
+        let changed = false;
+        const merged = [...this.nodes.map(n => ({ name: n.name, token: n.token }))];
+
+        for (const row of dbTokens) {
+          if (row.token && !currentByToken.has(row.token)) {
+            merged.push({ name: row.name || 'Akun Cloud', token: row.token });
+            changed = true;
+          }
+        }
+
+        if (changed) {
+          const combinedStr = merged.map((m, idx) => `${m.name || `Akun ${idx + 1}`} | ${m.token}`).join(', ');
+          process.env.BROWSERLESS_TOKENS = combinedStr;
+          this.loadTokensFromRawList(merged);
+        }
+      } else if (this.nodes.length > 0) {
+        // Seed initial env tokens into Supabase once
+        await db.syncTokens(this.nodes.map(n => ({ id: n.id, name: n.name, token: n.token })));
+      }
+    } catch (e) {
+      console.warn('[BrowserlessPool] Supabase token sync skipped:', e.message);
+      this._dbSynced = false;
+    }
   }
 
   /**
@@ -101,6 +138,13 @@ class BrowserlessPool {
       }
     }
 
+    this.loadTokensFromRawList(rawList);
+  }
+
+  /**
+   * Builds normalized pool node objects from a raw token/object array.
+   */
+  loadTokensFromRawList(rawList) {
     // Parse into structured { name, token } objects and deduplicate by token
     const parsedEntries = [];
     const seenTokens = new Set();
@@ -161,14 +205,16 @@ class BrowserlessPool {
   }
 
   /**
-   * Persists items to .env file preserving custom account names
+   * Persists items to .env file and Supabase (if configured), preserving custom account names.
    */
   saveTokensToEnv(items) {
     const envPath = path.resolve(__dirname, '../.env');
     let content = '';
-    if (fs.existsSync(envPath)) {
-      content = fs.readFileSync(envPath, 'utf8');
-    }
+    try {
+      if (fs.existsSync(envPath)) {
+        content = fs.readFileSync(envPath, 'utf8');
+      }
+    } catch (e) {}
 
     const formattedList = items.map((item, idx) => {
       if (typeof item === 'object' && item !== null) {
@@ -193,8 +239,21 @@ class BrowserlessPool {
       content += `ADMIN_SECRET_CODE="${adminCode}"\n`;
     }
 
-    fs.writeFileSync(envPath, content, 'utf8');
+    try {
+      fs.writeFileSync(envPath, content, 'utf8');
+    } catch (e) {
+      console.warn('[BrowserlessPool] Could not write .env:', e.message);
+    }
     process.env.BROWSERLESS_TOKENS = combinedStr;
+
+    if (db.isConfigured()) {
+      const dbPayload = items.map((item, idx) => ({
+        id: `node-${idx + 1}`,
+        name: (typeof item === 'object' ? item.name : '') || `Akun ${idx + 1}`,
+        token: typeof item === 'object' ? item.token : String(item)
+      }));
+      db.syncTokens(dbPayload).catch(() => {});
+    }
   }
 
   /**
@@ -248,7 +307,7 @@ class BrowserlessPool {
     }
 
     this.saveTokensToEnv(currentItems);
-    this.loadTokens();
+    this.loadTokensFromRawList(currentItems);
     return { added, total: this.nodes.length, nodes: this.nodes };
   }
 
@@ -266,7 +325,7 @@ class BrowserlessPool {
       .map(n => ({ name: n.name, token: n.token }));
 
     this.saveTokensToEnv(remaining);
-    this.loadTokens();
+    this.loadTokensFromRawList(remaining);
     return { removedId: targetNode.id, remaining: this.nodes.length };
   }
 
