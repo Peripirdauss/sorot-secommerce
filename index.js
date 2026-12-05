@@ -107,11 +107,25 @@ const server = http.createServer((req, res) => {
     }
 
     if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+      const MAX_BODY_BYTES = 1024 * 1024; // 1 MB cap to prevent OOM
       let bodyData = '';
+      let bodyBytes = 0;
+      let aborted = false;
+
       req.on('data', chunk => {
+        if (aborted) return;
+        bodyBytes += chunk.length;
+        if (bodyBytes > MAX_BODY_BYTES) {
+          aborted = true;
+          res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Payload terlalu besar (maksimal 1 MB)' }));
+          req.destroy();
+          return;
+        }
         bodyData += chunk;
       });
       req.on('end', () => {
+        if (aborted) return;
         try {
           req.body = bodyData ? JSON.parse(bodyData) : {};
         } catch (e) {

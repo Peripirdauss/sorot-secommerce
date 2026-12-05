@@ -12,20 +12,23 @@ const limiter = require("./limiter");
 const db = require("./db");
 const auth = require("./auth");
 
-// Helper to determine client fingerprint
+// Helper to determine client fingerprint (strictly sanitized against XSS/injection)
 function getClientFingerprint(req) {
   const headerFp = req.headers['x-sorot-fingerprint'];
-  if (headerFp && headerFp.trim()) return headerFp.trim();
+  if (headerFp && typeof headerFp === 'string') {
+    const safe = headerFp.trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64);
+    if (safe) return safe;
+  }
 
   const forwarded = req.headers['x-forwarded-for'];
   if (forwarded) {
-    const firstIp = forwarded.split(',')[0].trim();
+    const firstIp = String(forwarded).split(',')[0].trim().replace(/[^a-zA-Z0-9.:_-]/g, '').slice(0, 64);
     if (firstIp) return firstIp;
   }
 
   const socketIp = req.socket?.remoteAddress;
   if (socketIp && socketIp !== '::1' && socketIp !== '127.0.0.1') {
-    return socketIp;
+    return String(socketIp).replace(/[^a-zA-Z0-9.:_-]/g, '').slice(0, 64) || 'local_browser_client';
   }
 
   return 'local_browser_client';
@@ -39,17 +42,32 @@ async function delay(ms) {
   return new Promise(res => setTimeout(res, ms));
 }
 
-// Normalizes TikTok video URLs and accepts bare video IDs
+const ALLOWED_TIKTOK_HOSTS = new Set([
+  'tiktok.com',
+  'www.tiktok.com',
+  'vm.tiktok.com',
+  'vt.tiktok.com',
+  'm.tiktok.com'
+]);
+
+// Normalizes TikTok video URLs, accepts bare video IDs, and blocks non-TikTok URLs (anti-SSRF)
 function normalizeTikTokUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
-  const trimmed = rawUrl.trim();
+  let trimmed = rawUrl.trim();
   if (/^\d{15,22}$/.test(trimmed)) {
     return `https://www.tiktok.com/@creator/video/${trimmed}`;
   }
-  if (trimmed.startsWith('tiktok.com') || trimmed.startsWith('www.tiktok.com')) {
-    return `https://${trimmed}`;
+  if (/^(www\.|vm\.|vt\.|m\.)?tiktok\.com\//i.test(trimmed)) {
+    trimmed = `https://${trimmed}`;
   }
-  return trimmed;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+    if (!ALLOWED_TIKTOK_HOSTS.has(u.hostname.toLowerCase())) return '';
+    return u.toString();
+  } catch (e) {
+    return '';
+  }
 }
 
 const KNOWN_CREATOR_SAMPLES = {
@@ -567,9 +585,14 @@ function timingSafeMatch(a, b) {
 
 // Vercel serverless function & local Node.js handler
 module.exports = async (req, res) => {
-  // Enable CORS & anti-indexing headers for API endpoints
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  const rawUrl = req.url || '/api';
+  const parsed = new URL(rawUrl, 'http://localhost');
+  const isAdminApi = parsed.pathname.startsWith('/api/admin');
+
+  // Enable CORS on public API routes only; never expose wildcard CORS on admin API
+  if (!isAdminApi) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
   res.setHeader('Access-Control-Allow-Headers', 'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization, X-Sorot-Fingerprint, x-admin-code');
   res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet');
@@ -581,9 +604,6 @@ module.exports = async (req, res) => {
 
   // Ensure Browserless tokens from Supabase (if configured) are loaded
   await pool.ensureDbSync();
-
-  const rawUrl = req.url || '/api';
-  const parsed = new URL(rawUrl, 'http://localhost');
 
   let body = req.body;
   if (typeof body === 'string') {
@@ -1237,6 +1257,9 @@ module.exports = async (req, res) => {
     }
 
     const cleanedUrls = urls.map(normalizeTikTokUrl).filter(u => u.length > 0);
+    if (cleanedUrls.length === 0) {
+      return res.status(400).json({ error: "URL tidak valid. Hanya link TikTok resmi (tiktok.com / vm.tiktok.com) yang diizinkan." });
+    }
     const quotaCheck = checkContextQuotaAllowed(ctx, cleanedUrls.length);
 
     if (!quotaCheck.allowed) {
