@@ -28,10 +28,12 @@ class SupabaseDB {
 
     const headers = {
       apikey: key,
-      Authorization: `Bearer ${key}`,
       'Content-Type': 'application/json',
       ...(options.headers || {})
     };
+    if (!key.startsWith('sb_')) {
+      headers.Authorization = `Bearer ${key}`;
+    }
 
     const res = await fetch(`${url}/rest/v1/${tablePath}`, {
       method: options.method || 'GET',
