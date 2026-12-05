@@ -502,11 +502,106 @@ module.exports = async (req, res) => {
       ok: true,
       googleEnabled: auth.isGoogleAuthEnabled(),
       googleClientId: auth.getGoogleClientId() || null,
+      emailAuthEnabled: true,
       loginRequired: auth.isLoginRequired(),
       supabaseEnabled: db.isConfigured(),
       authenticated: Boolean(ctx.authenticated),
       user: ctx.quota || ctx.user || null
     });
+  }
+
+  if (parsed.pathname === '/api/auth/register' && req.method === 'POST') {
+    try {
+      if (!db.isConfigured()) {
+        return res.status(503).json({
+          ok: false,
+          error: 'Database Supabase belum terhubung di environment server.'
+        });
+      }
+
+      const email = String(body?.email || '').trim().toLowerCase();
+      const name = String(body?.name || '').trim();
+      const password = String(body?.password || '');
+
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ ok: false, error: 'Masukkan alamat email yang valid.' });
+      }
+      if (password.length < 6) {
+        return res.status(400).json({ ok: false, error: 'Password minimal 6 karakter.' });
+      }
+
+      const passwordHash = auth.hashPassword(password);
+      const dbUser = await db.registerEmailUser({ email, name, passwordHash });
+      const userQuota = formatSupabaseQuota(dbUser);
+      const sessionToken = auth.signSessionToken({
+        email: dbUser.email,
+        name: dbUser.name,
+        picture: dbUser.picture || '',
+        sub: dbUser.google_sub || ''
+      });
+      auth.setSessionCookie(res, req, sessionToken);
+
+      return res.status(200).json({
+        ok: true,
+        token: sessionToken,
+        user: userQuota
+      });
+    } catch (err) {
+      const status = err.code === 'EMAIL_EXISTS' ? 409 : 400;
+      return res.status(status).json({
+        ok: false,
+        error: err.message || 'Pendaftaran gagal'
+      });
+    }
+  }
+
+  if (parsed.pathname === '/api/auth/login' && req.method === 'POST') {
+    try {
+      if (!db.isConfigured()) {
+        return res.status(503).json({
+          ok: false,
+          error: 'Database Supabase belum terhubung di environment server.'
+        });
+      }
+
+      const email = String(body?.email || '').trim().toLowerCase();
+      const password = String(body?.password || '');
+      if (!email || !password) {
+        return res.status(400).json({ ok: false, error: 'Email dan password wajib diisi.' });
+      }
+
+      const dbUser = await db.getUser(email);
+      if (!dbUser) {
+        return res.status(401).json({ ok: false, error: 'Email belum terdaftar. Silakan daftar terlebih dahulu.' });
+      }
+      if (!dbUser.password_hash) {
+        return res.status(401).json({ ok: false, error: 'Akun ini terdaftar via Google. Silakan masuk menggunakan tombol Google.' });
+      }
+      if (!auth.verifyPassword(password, dbUser.password_hash)) {
+        return res.status(401).json({ ok: false, error: 'Email atau password salah.' });
+      }
+
+      await db.touchUserLastSeen(email);
+      const userQuota = formatSupabaseQuota(dbUser);
+      const sessionToken = auth.signSessionToken({
+        email: dbUser.email,
+        name: dbUser.name,
+        picture: dbUser.picture || '',
+        sub: dbUser.google_sub || ''
+      });
+      auth.setSessionCookie(res, req, sessionToken);
+
+      return res.status(200).json({
+        ok: true,
+        token: sessionToken,
+        user: userQuota
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: err.message || 'Login gagal'
+      });
+    }
   }
 
   if (parsed.pathname === '/api/auth/google' && req.method === 'POST') {

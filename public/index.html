@@ -22,8 +22,9 @@
         <span class="brand-tagline">See the Pattern Behind Every Content.</span>
       </a>
       <div class="nav-actions">
-        <div id="authNavContainer" style="display: none; align-items: center; gap: var(--space-xs);">
-          <div id="googleHeaderBtn"></div>
+        <div id="authNavContainer" style="display: flex; align-items: center; gap: var(--space-xs);">
+          <div id="googleHeaderBtn" style="display: none;"></div>
+          <button type="button" class="btn btn-primary" id="openAuthModalBtn">Masuk / Daftar</button>
           <div id="userChip" style="display: none; align-items: center; gap: 8px; padding: 4px 10px; border-radius: var(--radius-pill); border: var(--rule-hair) solid var(--color-rule-2); background: var(--color-paper-2);">
             <img id="userAvatarImg" src="/brand/sorot-icon.png" alt="User" style="width: 22px; height: 22px; border-radius: 50%; object-fit: cover;">
             <span id="userNameText" style="font-size: var(--text-xs); font-weight: 600; color: var(--color-ink); max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"></span>
@@ -431,6 +432,9 @@
         </p>
 
         <div style="display: flex; gap: var(--space-xs); justify-content: center; flex-wrap: wrap;">
+          <button type="button" class="btn btn-primary" id="quotaSignupBtn" style="display: none;">
+            Daftar / Masuk (Buka Kuota Baru)
+          </button>
           <a href="https://wa.me/?text=Halo%20Secommercs,%20saya%20sudah%20mencapai%20limit%2050%20video%20di%20Sorot%20dan%20ingin%20upgrade%20unlimited%20access" target="_blank" rel="noopener noreferrer" class="btn btn-primary" id="quotaContactBtn">
             Contact Us (WhatsApp / Team)
           </a>
@@ -442,24 +446,61 @@
     </div>
   </div>
 
-  <!-- Google Sign-In Required Modal -->
+  <!-- Login / Signup Modal (Google & Email) -->
   <div class="modal-backdrop" id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginModalHeading" style="display: none;">
-    <div class="modal-dialog" style="max-width: 460px; text-align: center;">
-      <div class="modal-header" style="justify-content: center; border-bottom: none; padding-bottom: 0;">
-        <div style="width: 52px; height: 52px; border-radius: var(--radius-card); background: var(--color-accent-wash); border: var(--rule-hair) solid var(--color-accent); display: flex; align-items: center; justify-content: center; margin: 0 auto var(--space-xs);">
-          <img src="/brand/sorot-icon.png" alt="Sorot Sign In" style="width: 30px; height: 30px; object-fit: contain;">
+    <div class="modal-dialog" style="max-width: 440px; text-align: left;">
+      <div class="modal-header" style="justify-content: space-between; align-items: center;">
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <img src="/brand/sorot-icon.png" alt="Sorot" style="width: 26px; height: 26px; object-fit: contain;">
+          <h3 class="panel-title" id="loginModalHeading" style="font-family: var(--font-display); font-size: var(--text-lg); font-weight: 700; color: var(--color-ink); margin: 0;">
+            Masuk atau Daftar Akun Sorot
+          </h3>
         </div>
+        <button type="button" class="btn btn-sm" id="closeLoginModalBtn" aria-label="Tutup">Tutup</button>
       </div>
-      <div class="modal-body" style="padding-top: var(--space-xs);">
-        <h3 class="panel-title" id="loginModalHeading" style="font-family: var(--font-display); font-size: var(--text-xl); font-weight: 700; color: var(--color-ink); margin-bottom: var(--space-xs);">
-          Masuk dengan Akun Google
-        </h3>
-        <p style="font-size: var(--text-sm); color: var(--color-muted); line-height: 1.55; margin-bottom: var(--space-md);">
-          Login gratis dengan akun Google Anda untuk mulai menganalisis video TikTok, menyimpan kuota akun, dan membuka akses penuh Sorot.
+      <div class="modal-body" style="padding-top: var(--space-sm);">
+        <p style="font-size: var(--text-xs); color: var(--color-muted); line-height: 1.5; margin-bottom: var(--space-md);">
+          Masuk dengan Google atau daftar menggunakan email untuk membuka kuota akun gratis (50 link) dan menyimpan akses Anda.
         </p>
-        <div id="loginModalAlert" class="scrape-notice notice-error" style="display: none; margin-bottom: var(--space-md); text-align: left;"></div>
-        <div id="googleModalBtn" style="display: flex; justify-content: center; margin-bottom: var(--space-md); min-height: 44px;"></div>
-        <button type="button" class="btn btn-sm" id="closeLoginModalBtn">Nanti Saja</button>
+
+        <div id="loginModalAlert" class="scrape-notice notice-error" style="display: none; margin-bottom: var(--space-md);"></div>
+
+        <!-- Google Sign-In Section (shown when GOOGLE_CLIENT_ID is configured) -->
+        <div id="googleModalSection" style="display: none; margin-bottom: var(--space-md);">
+          <div id="googleModalBtn" style="display: flex; justify-content: center; min-height: 42px;"></div>
+          <div style="display: flex; align-items: center; gap: 10px; margin: var(--space-md) 0 var(--space-xs); color: var(--color-muted); font-size: var(--text-xs);">
+            <span style="flex: 1; height: 1px; background: var(--color-rule);"></span>
+            <span>atau gunakan Email</span>
+            <span style="flex: 1; height: 1px; background: var(--color-rule);"></span>
+          </div>
+        </div>
+
+        <!-- Tabs: Masuk vs Daftar -->
+        <div class="mode-toggle" role="tablist" style="margin-bottom: var(--space-md);">
+          <button type="button" class="mode-toggle-btn active" id="authTabLoginBtn" role="tab" aria-selected="true">Masuk</button>
+          <button type="button" class="mode-toggle-btn" id="authTabRegisterBtn" role="tab" aria-selected="false">Daftar Akun Baru</button>
+        </div>
+
+        <form id="emailAuthForm" onsubmit="return false;">
+          <div id="authNameGroup" style="margin-bottom: var(--space-sm); display: none;">
+            <label for="authNameInput" style="display: block; font-size: var(--text-xs); font-weight: 600; color: var(--color-ink); margin-bottom: 4px;">Nama Lengkap</label>
+            <input type="text" id="authNameInput" class="single-input" placeholder="Nama Anda" autocomplete="name">
+          </div>
+
+          <div style="margin-bottom: var(--space-sm);">
+            <label for="authEmailInput" style="display: block; font-size: var(--text-xs); font-weight: 600; color: var(--color-ink); margin-bottom: 4px;">Alamat Email</label>
+            <input type="email" id="authEmailInput" class="single-input" placeholder="nama@email.com" autocomplete="email" required>
+          </div>
+
+          <div style="margin-bottom: var(--space-md);">
+            <label for="authPasswordInput" style="display: block; font-size: var(--text-xs); font-weight: 600; color: var(--color-ink); margin-bottom: 4px;">Password (min. 6 karakter)</label>
+            <input type="password" id="authPasswordInput" class="single-input" placeholder="Minimal 6 karakter" autocomplete="current-password" required>
+          </div>
+
+          <button type="submit" class="btn btn-primary" id="authSubmitBtn" style="width: 100%;">
+            Masuk dengan Email
+          </button>
+        </form>
       </div>
     </div>
   </div>
@@ -1976,33 +2017,65 @@
     function updateAuthUI() {
       const container = document.getElementById('authNavContainer');
       const googleBtnWrap = document.getElementById('googleHeaderBtn');
+      const openAuthBtn = document.getElementById('openAuthModalBtn');
       const userChip = document.getElementById('userChip');
       const avatarImg = document.getElementById('userAvatarImg');
       const userNameText = document.getElementById('userNameText');
+      const googleModalSection = document.getElementById('googleModalSection');
 
       if (!container) return;
-
-      if (!authConfig.googleEnabled) {
-        container.style.display = 'none';
-        return;
-      }
-
       container.style.display = 'flex';
 
+      if (googleModalSection) {
+        googleModalSection.style.display = authConfig.googleEnabled ? 'block' : 'none';
+      }
+
       if (currentAuthUser && currentAuthUser.email) {
-        googleBtnWrap.style.display = 'none';
+        if (googleBtnWrap) googleBtnWrap.style.display = 'none';
+        if (openAuthBtn) openAuthBtn.style.display = 'none';
         userChip.style.display = 'flex';
         avatarImg.src = currentAuthUser.picture || '/brand/sorot-icon.png';
         userNameText.textContent = currentAuthUser.name || currentAuthUser.email;
         userNameText.title = currentAuthUser.email;
       } else {
         userChip.style.display = 'none';
-        googleBtnWrap.style.display = 'block';
+        if (openAuthBtn) openAuthBtn.style.display = 'inline-flex';
+        if (googleBtnWrap) {
+          googleBtnWrap.style.display = authConfig.googleEnabled ? 'block' : 'none';
+        }
       }
     }
 
-    function openLoginModal(msg) {
+    let authModalMode = 'login'; // 'login' | 'register'
+
+    function setAuthModalTab(mode) {
+      authModalMode = mode === 'register' ? 'register' : 'login';
+      const loginTab = document.getElementById('authTabLoginBtn');
+      const regTab = document.getElementById('authTabRegisterBtn');
+      const nameGroup = document.getElementById('authNameGroup');
+      const submitBtn = document.getElementById('authSubmitBtn');
+      const pwdInput = document.getElementById('authPasswordInput');
+      const alertBox = document.getElementById('loginModalAlert');
+      if (alertBox) alertBox.style.display = 'none';
+
+      if (authModalMode === 'register') {
+        loginTab.classList.remove('active');
+        regTab.classList.add('active');
+        nameGroup.style.display = 'block';
+        submitBtn.textContent = 'Daftar & Buka Kuota Baru (50 Link)';
+        pwdInput.setAttribute('autocomplete', 'new-password');
+      } else {
+        regTab.classList.remove('active');
+        loginTab.classList.add('active');
+        nameGroup.style.display = 'none';
+        submitBtn.textContent = 'Masuk dengan Email';
+        pwdInput.setAttribute('autocomplete', 'current-password');
+      }
+    }
+
+    function openLoginModal(msg, defaultTab = 'login') {
       const modal = document.getElementById('loginModal');
+      setAuthModalTab(defaultTab);
       const alertBox = document.getElementById('loginModalAlert');
       if (alertBox) {
         if (msg) {
@@ -2022,6 +2095,61 @@
       const modal = document.getElementById('loginModal');
       if (modal) modal.style.display = 'none';
     }
+
+    document.getElementById('openAuthModalBtn').addEventListener('click', () => openLoginModal(null, 'login'));
+    document.getElementById('authTabLoginBtn').addEventListener('click', () => setAuthModalTab('login'));
+    document.getElementById('authTabRegisterBtn').addEventListener('click', () => setAuthModalTab('register'));
+    document.getElementById('quotaSignupBtn').addEventListener('click', () => {
+      closeQuotaModal();
+      openLoginModal(null, 'register');
+    });
+
+    document.getElementById('emailAuthForm').addEventListener('submit', async () => {
+      const email = document.getElementById('authEmailInput').value.trim();
+      const password = document.getElementById('authPasswordInput').value;
+      const name = document.getElementById('authNameInput').value.trim();
+      const alertBox = document.getElementById('loginModalAlert');
+      const submitBtn = document.getElementById('authSubmitBtn');
+
+      alertBox.style.display = 'none';
+      const endpoint = authModalMode === 'register' ? '/api/auth/register' : '/api/auth/login';
+      const origLabel = submitBtn.textContent;
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Memproses...';
+
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password, name })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || 'Autentikasi gagal');
+        }
+
+        if (data.token) {
+          localStorage.setItem('sorot_auth_token', data.token);
+        }
+        currentAuthUser = data.user;
+        updateAuthUI();
+        updateQuotaBadge(data.user);
+        closeLoginModal();
+        document.getElementById('authPasswordInput').value = '';
+        showNotice(
+          authModalMode === 'register'
+            ? `Akun ${data.user.email} berhasil dibuat! Kuota baru Anda: ${data.user.remaining}/${data.user.max}.`
+            : `Selamat datang kembali, ${data.user.name || data.user.email}!`,
+          'info'
+        );
+      } catch (err) {
+        alertBox.textContent = err.message;
+        alertBox.style.display = 'block';
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = origLabel;
+      }
+    });
 
     function renderGoogleButtons() {
       if (!window.google || !window.google.accounts || !authConfig.googleClientId) return;
@@ -2109,7 +2237,7 @@
       }
       updateAuthUI();
       fetchQuotaStatus();
-      showNotice('Anda telah keluar dari akun Google.', 'info');
+      showNotice('Anda telah keluar dari akun.', 'info');
     });
 
     function updateQuotaBadge(quota) {
@@ -2137,7 +2265,7 @@
 
       if (authConfig.loginRequired && !currentAuthUser) {
         badge.className = 'pill-badge pill-standard';
-        badge.textContent = 'Login Google (50 Free)';
+        badge.textContent = 'Masuk / Daftar (50 Free)';
         return;
       }
 
@@ -2198,6 +2326,11 @@
       const max = quotaData?.max ?? currentQuota.max ?? 50;
       const numEl = document.getElementById('quotaModalUsedNum');
       if (numEl) numEl.textContent = `${used} / ${max}`;
+
+      const signupBtn = document.getElementById('quotaSignupBtn');
+      if (signupBtn) {
+        signupBtn.style.display = (!currentAuthUser || !currentAuthUser.email) ? 'inline-flex' : 'none';
+      }
 
       const contactBtn = document.getElementById('quotaContactBtn');
       if (contactBtn) {

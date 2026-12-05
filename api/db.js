@@ -123,6 +123,88 @@ class SupabaseDB {
     return Array.isArray(created) && created[0] ? created[0] : created;
   }
 
+  async registerEmailUser({ email, name = '', passwordHash }) {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      throw new Error('Format email tidak valid');
+    }
+
+    const existing = await this.getUser(cleanEmail);
+    const nowIso = new Date().toISOString();
+
+    if (existing) {
+      if (existing.password_hash) {
+        const err = new Error('Email ini sudah terdaftar. Silakan gunakan tab Masuk.');
+        err.code = 'EMAIL_EXISTS';
+        throw err;
+      }
+      if (existing.google_sub) {
+        const err = new Error('Email ini sudah terdaftar menggunakan Login Google. Silakan masuk dengan Google.');
+        err.code = 'EMAIL_EXISTS';
+        throw err;
+      }
+      // Pre-approved VIP/custom user created by admin before user signed up: attach password!
+      try {
+        const updated = await this.request(
+          `sorot_users?email=eq.${encodeURIComponent(cleanEmail)}`,
+          {
+            method: 'PATCH',
+            headers: { Prefer: 'return=representation' },
+            body: {
+              name: name || existing.name || cleanEmail.split('@')[0],
+              auth_provider: 'email',
+              password_hash: passwordHash,
+              last_seen: nowIso
+            }
+          }
+        );
+        return Array.isArray(updated) && updated[0] ? updated[0] : existing;
+      } catch (e) {
+        if (/password_hash|auth_provider/i.test(e.message)) {
+          throw new Error('Skema tabel Supabase perlu diupdate. Jalankan ALTER TABLE di supabase/schema.sql pada SQL Editor Supabase.');
+        }
+        throw e;
+      }
+    }
+
+    try {
+      const created = await this.request('sorot_users', {
+        method: 'POST',
+        headers: { Prefer: 'return=representation' },
+        body: {
+          email: cleanEmail,
+          name: name || cleanEmail.split('@')[0],
+          picture: '',
+          google_sub: '',
+          auth_provider: 'email',
+          password_hash: passwordHash,
+          quota_used: 0,
+          quota_max: 50,
+          is_unlimited: false,
+          is_blocked: false,
+          notes: '',
+          first_seen: nowIso,
+          last_seen: nowIso
+        }
+      });
+      return Array.isArray(created) && created[0] ? created[0] : created;
+    } catch (e) {
+      if (/password_hash|auth_provider/i.test(e.message)) {
+        throw new Error('Skema tabel Supabase perlu diupdate. Jalankan ALTER TABLE di supabase/schema.sql pada SQL Editor Supabase.');
+      }
+      throw e;
+    }
+  }
+
+  async touchUserLastSeen(email) {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    if (!cleanEmail || !this.isConfigured()) return;
+    await this.request(`sorot_users?email=eq.${encodeURIComponent(cleanEmail)}`, {
+      method: 'PATCH',
+      body: { last_seen: new Date().toISOString() }
+    }).catch(() => {});
+  }
+
   async adminUpsertUser({ email, name, quota_max, is_unlimited, is_blocked, quota_used, notes }) {
     const cleanEmail = String(email || '').trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {

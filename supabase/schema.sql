@@ -6,6 +6,8 @@ CREATE TABLE IF NOT EXISTS public.sorot_users (
   name TEXT DEFAULT '',
   picture TEXT DEFAULT '',
   google_sub TEXT DEFAULT '',
+  auth_provider TEXT NOT NULL DEFAULT 'google',
+  password_hash TEXT DEFAULT '',
   quota_used INTEGER NOT NULL DEFAULT 0,
   quota_max INTEGER NOT NULL DEFAULT 50,
   is_unlimited BOOLEAN NOT NULL DEFAULT FALSE,
@@ -14,6 +16,10 @@ CREATE TABLE IF NOT EXISTS public.sorot_users (
   first_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Aman dijalankan ulang untuk tabel yang sudah dibuat sebelumnya:
+ALTER TABLE public.sorot_users ADD COLUMN IF NOT EXISTS auth_provider TEXT NOT NULL DEFAULT 'google';
+ALTER TABLE public.sorot_users ADD COLUMN IF NOT EXISTS password_hash TEXT DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS public.sorot_tokens (
   id TEXT PRIMARY KEY,

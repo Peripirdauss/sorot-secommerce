@@ -12,8 +12,35 @@ function isGoogleAuthEnabled() {
 }
 
 function isLoginRequired() {
-  if (!isGoogleAuthEnabled()) return false;
-  return String(process.env.REQUIRE_GOOGLE_LOGIN || 'true').trim().toLowerCase() !== 'false';
+  const explicit = String(process.env.REQUIRE_LOGIN || process.env.REQUIRE_GOOGLE_LOGIN || 'false')
+    .trim()
+    .toLowerCase();
+  return explicit === 'true';
+}
+
+function hashPassword(password) {
+  const pwd = String(password || '');
+  if (pwd.length < 6) {
+    throw new Error('Password minimal 6 karakter');
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(pwd, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password, storedHash) {
+  try {
+    const pwd = String(password || '');
+    const parts = String(storedHash || '').split(':');
+    if (parts.length !== 2) return false;
+    const [salt, expectedHex] = parts;
+    const derived = crypto.scryptSync(pwd, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch (e) {
+    return false;
+  }
 }
 
 function getAuthSecret() {
@@ -198,6 +225,8 @@ module.exports = {
   getGoogleClientId,
   isGoogleAuthEnabled,
   isLoginRequired,
+  hashPassword,
+  verifyPassword,
   signSessionToken,
   verifySessionToken,
   extractSessionFromRequest,

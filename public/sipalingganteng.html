@@ -1115,6 +1115,7 @@
                 else if (isCapped) statusBadge = '<span class="pill-badge pill-passive">LIMIT CAPPED</span>';
 
                 const pic = u.picture || '/brand/sorot-icon.png';
+                const providerLabel = (u.auth_provider === 'email' || (!u.google_sub && u.password_hash)) ? 'Email' : 'Google';
                 const lastSeenText = u.last_seen ? new Date(u.last_seen).toLocaleString('id-ID') : '-';
 
                 return `
@@ -1123,7 +1124,7 @@
                       <div style="display: flex; align-items: center; gap: 8px;">
                         <img src="${escapeHtml(pic)}" alt="" style="width: 26px; height: 26px; border-radius: 50%; object-fit: cover;" onerror="this.src='/brand/sorot-icon.png'">
                         <div>
-                          <div style="font-weight: 700; color: var(--color-ink);">${escapeHtml(u.name || u.email)}</div>
+                          <div style="font-weight: 700; color: var(--color-ink);">${escapeHtml(u.name || u.email)} <span style="font-size: 10px; font-weight: 600; color: var(--color-muted); border: 1px solid var(--color-rule); border-radius: 4px; padding: 0 4px; margin-left: 4px;">${providerLabel}</span></div>
                           <div style="color: var(--color-muted); font-family: var(--font-outlier); font-size: 11px;">${escapeHtml(u.email)}</div>
                         </div>
                       </div>
