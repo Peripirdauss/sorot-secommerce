@@ -636,6 +636,7 @@ module.exports = async (req, res) => {
   // --- Public Auth Endpoints (/api/auth/*) ---
   if (parsed.pathname === '/api/auth/config' && req.method === 'GET') {
     const ctx = await resolveUserContext(req).catch(() => ({ authenticated: false, user: null, quota: null }));
+    const contactSettings = await db.getContactSettings().catch(() => null);
     return res.status(200).json({
       ok: true,
       googleEnabled: auth.isGoogleAuthEnabled(),
@@ -644,7 +645,8 @@ module.exports = async (req, res) => {
       loginRequired: auth.isLoginRequired(),
       supabaseEnabled: db.isConfigured(),
       authenticated: Boolean(ctx.authenticated),
-      user: ctx.quota || ctx.user || null
+      user: ctx.quota || ctx.user || null,
+      contactSettings
     });
   }
 
@@ -1126,6 +1128,29 @@ module.exports = async (req, res) => {
         const days = parseInt(parsed.searchParams.get('days') || '7', 10) || 7;
         const analytics = await db.getTrafficAnalytics(days);
         return res.status(200).json({ ok: true, ...analytics });
+      } catch (err) {
+        return res.status(500).json({ ok: false, error: err.message });
+      }
+    }
+
+    // 10. Contact / Upgrade Settings (/api/admin/settings/contact)
+    if (parsed.pathname === '/api/admin/settings/contact' && req.method === 'GET') {
+      try {
+        const settings = await db.getContactSettings();
+        return res.status(200).json({ ok: true, settings });
+      } catch (err) {
+        return res.status(500).json({ ok: false, error: err.message });
+      }
+    }
+
+    if (parsed.pathname === '/api/admin/settings/contact' && (req.method === 'POST' || req.method === 'PATCH')) {
+      try {
+        const settings = await db.saveContactSettings(body || {});
+        return res.status(200).json({
+          ok: true,
+          message: 'Pengaturan kontak penambahan kuota berhasil disimpan',
+          settings
+        });
       } catch (err) {
         return res.status(500).json({ ok: false, error: err.message });
       }

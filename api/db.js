@@ -3,10 +3,28 @@
  * Keeps Render Free Tier builds fast with zero extra npm dependencies.
  */
 
+const DEFAULT_CONTACT_SETTINGS = {
+  type: 'whatsapp', // 'whatsapp' | 'url'
+  whatsappNumber: '',
+  customUrl: '',
+  buttonLabel: 'Contact Us (WhatsApp / Team)',
+  messageTemplate: 'Halo Secommercs, saya sudah mencapai limit {{max}} video di Sorot{{email}} dan ingin upgrade akses unlimited.'
+};
+
+function normalizeWhatsappNumber(raw) {
+  let digits = String(raw || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('0')) {
+    digits = '62' + digits.slice(1);
+  }
+  return digits.slice(0, 20);
+}
+
 class SupabaseDB {
   constructor() {
     this.recentTrafficBuffer = [];
     this.trafficTableAvailable = true;
+    this.contactSettingsCache = { ...DEFAULT_CONTACT_SETTINGS };
   }
 
   getConfig() {
@@ -383,7 +401,9 @@ class SupabaseDB {
   async listUsers() {
     if (!this.isConfigured()) return [];
     const rows = await this.request('sorot_users?select=*&order=last_seen.desc&limit=500');
-    return Array.isArray(rows) ? rows : [];
+    return Array.isArray(rows)
+      ? rows.filter(r => !String(r.email || '').startsWith('__config__:'))
+      : [];
   }
 
   async deleteUser(email) {
@@ -646,6 +666,114 @@ class SupabaseDB {
       eventBreakdown: eventCounts,
       recentEvents: rows.slice(0, 40)
     };
+  }
+
+  // --- Admin Contact Upgrade Settings ---
+  normalizeContactSettings(raw = {}) {
+    const type = raw.type === 'url' ? 'url' : 'whatsapp';
+    const whatsappNumber = normalizeWhatsappNumber(raw.whatsappNumber || '');
+    let customUrl = String(raw.customUrl || '').trim();
+    if (customUrl && !/^(https?:\/\/|mailto:|tel:)/i.test(customUrl)) {
+      customUrl = `https://${customUrl}`;
+    }
+    const buttonLabel = String(raw.buttonLabel || '').trim() || DEFAULT_CONTACT_SETTINGS.buttonLabel;
+    const messageTemplate = String(raw.messageTemplate || '').trim() || DEFAULT_CONTACT_SETTINGS.messageTemplate;
+    return {
+      type,
+      whatsappNumber,
+      customUrl,
+      buttonLabel: buttonLabel.slice(0, 80),
+      messageTemplate: messageTemplate.slice(0, 400)
+    };
+  }
+
+  async getContactSettings() {
+    if (!this.isConfigured()) {
+      return this.contactSettingsCache;
+    }
+
+    // Primary: sorot_settings table
+    try {
+      const rows = await this.request(`sorot_settings?key=eq.contact_upgrade&select=value&limit=1`);
+      if (Array.isArray(rows) && rows[0]?.value) {
+        this.contactSettingsCache = this.normalizeContactSettings(rows[0].value);
+        return this.contactSettingsCache;
+      }
+    } catch (e) {
+      // Fallback: hidden __config__:contact_upgrade row in sorot_users
+      if (/sorot_settings|relation|does not exist|schema cache/i.test(e.message)) {
+        try {
+          const fallbackRow = await this.getUser('__config__:contact_upgrade');
+          if (fallbackRow?.notes) {
+            const parsed = JSON.parse(fallbackRow.notes);
+            this.contactSettingsCache = this.normalizeContactSettings(parsed);
+            return this.contactSettingsCache;
+          }
+        } catch (err2) {}
+      }
+    }
+
+    // Fallback check even if sorot_settings exists but is empty
+    try {
+      const fallbackRow = await this.getUser('__config__:contact_upgrade');
+      if (fallbackRow?.notes) {
+        const parsed = JSON.parse(fallbackRow.notes);
+        this.contactSettingsCache = this.normalizeContactSettings(parsed);
+        return this.contactSettingsCache;
+      }
+    } catch (e) {}
+
+    return this.contactSettingsCache;
+  }
+
+  async saveContactSettings(raw = {}) {
+    const normalized = this.normalizeContactSettings(raw);
+    this.contactSettingsCache = normalized;
+
+    if (!this.isConfigured()) {
+      return normalized;
+    }
+
+    try {
+      await this.request('sorot_settings', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates' },
+        body: {
+          key: 'contact_upgrade',
+          value: normalized,
+          updated_at: new Date().toISOString()
+        }
+      });
+      return normalized;
+    } catch (e) {
+      if (/sorot_settings|relation|does not exist|schema cache/i.test(e.message)) {
+        const existing = await this.getUser('__config__:contact_upgrade');
+        const nowIso = new Date().toISOString();
+        if (existing) {
+          await this.request(`sorot_users?email=eq.${encodeURIComponent('__config__:contact_upgrade')}`, {
+            method: 'PATCH',
+            body: { notes: JSON.stringify(normalized), last_seen: nowIso }
+          });
+        } else {
+          await this.request('sorot_users', {
+            method: 'POST',
+            body: {
+              email: '__config__:contact_upgrade',
+              name: 'System Config',
+              quota_used: 0,
+              quota_max: 0,
+              is_unlimited: false,
+              is_blocked: true,
+              notes: JSON.stringify(normalized),
+              first_seen: nowIso,
+              last_seen: nowIso
+            }
+          });
+        }
+        return normalized;
+      }
+      throw e;
+    }
   }
 }
 

@@ -572,6 +572,58 @@
           <div id="trafficFeedContainer"></div>
         </div>
 
+        <!-- Contact / Upgrade Settings Card -->
+        <div class="admin-card" style="margin-top: var(--space-lg);">
+          <div class="admin-card-header" style="flex-wrap: wrap; gap: var(--space-xs);">
+            <div>
+              <h2 class="admin-card-title">Pengaturan Kontak Penambahan Kuota</h2>
+            </div>
+            <span class="pill-badge pill-standard">Muncul di Modal Limit 50</span>
+          </div>
+          <p style="font-size: var(--text-xs); color: var(--color-muted); margin-bottom: var(--space-md);">
+            Atur tujuan tombol kontak yang muncul saat pengguna mencapai limit 50 link atau saat klik <strong>Upgrade Limit</strong>.
+          </p>
+
+          <div id="contactSettingsAlert" class="portal-alert"></div>
+
+          <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-md);">
+            <div class="form-group">
+              <label class="form-label" for="contactTypeSelect">Tipe Kontak</label>
+              <select id="contactTypeSelect" class="form-input">
+                <option value="whatsapp">WhatsApp (Nomor HP)</option>
+                <option value="url">Link Custom (Telegram / Email / Web Form)</option>
+              </select>
+            </div>
+
+            <div class="form-group" id="contactWaGroup">
+              <label class="form-label" for="contactWaInput">Nomor WhatsApp Admin</label>
+              <input type="text" id="contactWaInput" class="form-input" placeholder="Contoh: 081234567890 atau 6281234567890">
+            </div>
+
+            <div class="form-group" id="contactUrlGroup" style="display: none;">
+              <label class="form-label" for="contactUrlInput">URL Kontak Custom</label>
+              <input type="text" id="contactUrlInput" class="form-input" placeholder="Contoh: https://t.me/username atau mailto:admin@secommercs.com">
+            </div>
+
+            <div class="form-group">
+              <label class="form-label" for="contactLabelInput">Teks Tombol Kontak</label>
+              <input type="text" id="contactLabelInput" class="form-input" placeholder="Contact Us (WhatsApp / Team)">
+            </div>
+
+            <div class="form-group" id="contactMsgGroup">
+              <label class="form-label" for="contactMsgInput">Template Pesan Otomatis (Placeholder: <code>{{email}}</code>, <code>{{used}}</code>, <code>{{max}}</code>)</label>
+              <input type="text" id="contactMsgInput" class="form-input" placeholder="Halo Secommercs, saya sudah mencapai limit {{max}} video di Sorot{{email}}...">
+            </div>
+          </div>
+
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: var(--space-sm); flex-wrap: wrap; margin-top: var(--space-xs);">
+            <div style="font-size: 11px; color: var(--color-muted); word-break: break-all;">
+              Preview Link: <code id="contactPreviewLink">-</code>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="saveContactSettingsBtn">Simpan Pengaturan Kontak</button>
+          </div>
+        </div>
+
         <!-- Legacy / Local Fingerprint Quota Control Card -->
         <div class="admin-card" style="margin-top: var(--space-lg);">
           <div class="admin-card-header">
@@ -691,6 +743,7 @@
       renderNodesList(poolData.nodes || []);
       loadGoogleUsers();
       loadTrafficAnalytics();
+      loadContactSettings();
       loadQuotas();
     }
 
@@ -1673,6 +1726,91 @@
     }
 
     document.getElementById('refreshTrafficBtn').addEventListener('click', loadTrafficAnalytics);
+
+    // --- Contact / Quota Upgrade Settings ---
+    function syncContactFormVisibility() {
+      const type = document.getElementById('contactTypeSelect').value;
+      document.getElementById('contactWaGroup').style.display = type === 'whatsapp' ? 'block' : 'none';
+      document.getElementById('contactMsgGroup').style.display = type === 'whatsapp' ? 'block' : 'none';
+      document.getElementById('contactUrlGroup').style.display = type === 'url' ? 'block' : 'none';
+      updateContactPreview();
+    }
+
+    function updateContactPreview() {
+      const type = document.getElementById('contactTypeSelect').value;
+      const previewEl = document.getElementById('contactPreviewLink');
+      if (!previewEl) return;
+      if (type === 'url') {
+        previewEl.textContent = document.getElementById('contactUrlInput').value.trim() || '(URL belum diisi)';
+      } else {
+        let digits = (document.getElementById('contactWaInput').value || '').replace(/\D/g, '');
+        if (digits.startsWith('0')) digits = '62' + digits.slice(1);
+        const msg = document.getElementById('contactMsgInput').value || 'Halo Secommercs...';
+        previewEl.textContent = `https://wa.me/${digits || '<pilih-kontak>'}?text=${encodeURIComponent(msg.slice(0, 60))}`;
+      }
+    }
+
+    async function loadContactSettings() {
+      try {
+        const res = await fetch('/api/admin/settings/contact', {
+          headers: { 'x-admin-code': activeAdminCode }
+        });
+        const data = await res.json();
+        if (data.ok && data.settings) {
+          const s = data.settings;
+          document.getElementById('contactTypeSelect').value = s.type || 'whatsapp';
+          document.getElementById('contactWaInput').value = s.whatsappNumber || '';
+          document.getElementById('contactUrlInput').value = s.customUrl || '';
+          document.getElementById('contactLabelInput').value = s.buttonLabel || 'Contact Us (WhatsApp / Team)';
+          document.getElementById('contactMsgInput').value = s.messageTemplate || '';
+          syncContactFormVisibility();
+        }
+      } catch (e) {
+        console.warn('Could not load contact settings:', e);
+      }
+    }
+
+    ['contactTypeSelect', 'contactWaInput', 'contactUrlInput', 'contactLabelInput', 'contactMsgInput'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener('input', syncContactFormVisibility);
+      if (el && el.tagName === 'SELECT') el.addEventListener('change', syncContactFormVisibility);
+    });
+
+    document.getElementById('saveContactSettingsBtn').addEventListener('click', async () => {
+      const alertBox = document.getElementById('contactSettingsAlert');
+      alertBox.style.display = 'none';
+      const payload = {
+        type: document.getElementById('contactTypeSelect').value,
+        whatsappNumber: document.getElementById('contactWaInput').value.trim(),
+        customUrl: document.getElementById('contactUrlInput').value.trim(),
+        buttonLabel: document.getElementById('contactLabelInput').value.trim(),
+        messageTemplate: document.getElementById('contactMsgInput').value.trim()
+      };
+
+      try {
+        const res = await fetch('/api/admin/settings/contact', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-admin-code': activeAdminCode
+          },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || 'Gagal menyimpan pengaturan kontak');
+        alertBox.className = 'portal-alert portal-alert-success';
+        alertBox.textContent = 'Pengaturan kontak penambahan kuota berhasil disimpan!';
+        alertBox.style.display = 'block';
+        if (data.settings) {
+          document.getElementById('contactWaInput').value = data.settings.whatsappNumber || '';
+          syncContactFormVisibility();
+        }
+      } catch (err) {
+        alertBox.className = 'portal-alert portal-alert-error';
+        alertBox.textContent = err.message;
+        alertBox.style.display = 'block';
+      }
+    });
 
     // Event listeners
     authForm.addEventListener('submit', () => {

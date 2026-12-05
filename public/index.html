@@ -2408,7 +2408,8 @@
           authConfig = {
             googleEnabled: Boolean(cfg.googleEnabled),
             googleClientId: cfg.googleClientId || null,
-            loginRequired: Boolean(cfg.loginRequired)
+            loginRequired: Boolean(cfg.loginRequired),
+            contactSettings: cfg.contactSettings || null
           };
           if (cfg.authenticated && cfg.user) {
             currentAuthUser = cfg.user;
@@ -2458,9 +2459,22 @@
 
       const contactBtn = document.getElementById('quotaContactBtn');
       if (contactBtn) {
+        const cfg = authConfig.contactSettings || {};
         const emailNote = currentAuthUser?.email ? ` (Email: ${currentAuthUser.email})` : '';
-        const waText = `Halo Secommercs, saya sudah mencapai limit ${max} video di Sorot${emailNote} dan ingin upgrade unlimited access`;
-        contactBtn.href = `https://wa.me/?text=${encodeURIComponent(waText)}`;
+        const template = cfg.messageTemplate || 'Halo Secommercs, saya sudah mencapai limit {{max}} video di Sorot{{email}} dan ingin upgrade akses unlimited.';
+        const finalMessage = template
+          .replace(/\{\{max\}\}/g, String(max))
+          .replace(/\{\{used\}\}/g, String(used))
+          .replace(/\{\{email\}\}/g, emailNote);
+
+        contactBtn.textContent = cfg.buttonLabel || 'Contact Us (WhatsApp / Team)';
+
+        if (cfg.type === 'url' && cfg.customUrl) {
+          contactBtn.href = cfg.customUrl;
+        } else {
+          const waNum = (cfg.whatsappNumber || '').replace(/\D/g, '');
+          contactBtn.href = `https://wa.me/${waNum}?text=${encodeURIComponent(finalMessage)}`;
+        }
       }
       modal.style.display = 'grid';
     }

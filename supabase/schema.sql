@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS public.sorot_traffic (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS public.sorot_settings (
+  key TEXT PRIMARY KEY,
+  value JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- Index untuk sorting user & traffic terbaru di dashboard admin
 CREATE INDEX IF NOT EXISTS idx_sorot_users_last_seen ON public.sorot_users (last_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_sorot_traffic_created_at ON public.sorot_traffic (created_at DESC);
@@ -62,3 +68,4 @@ CREATE INDEX IF NOT EXISTS idx_sorot_traffic_created_at ON public.sorot_traffic 
 ALTER TABLE public.sorot_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sorot_tokens ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sorot_traffic ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sorot_settings ENABLE ROW LEVEL SECURITY;
