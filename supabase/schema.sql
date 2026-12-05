@@ -17,7 +17,6 @@ CREATE TABLE IF NOT EXISTS public.sorot_users (
   last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Aman dijalankan ulang untuk tabel yang sudah dibuat sebelumnya:
 ALTER TABLE public.sorot_users ADD COLUMN IF NOT EXISTS auth_provider TEXT NOT NULL DEFAULT 'google';
 ALTER TABLE public.sorot_users ADD COLUMN IF NOT EXISTS password_hash TEXT DEFAULT '';
 
@@ -25,8 +24,19 @@ CREATE TABLE IF NOT EXISTS public.sorot_tokens (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL DEFAULT 'Akun Browserless',
   token TEXT NOT NULL UNIQUE,
+  units_used INTEGER NOT NULL DEFAULT 0,
+  units_limit INTEGER NOT NULL DEFAULT 1000,
+  is_exhausted BOOLEAN NOT NULL DEFAULT FALSE,
+  last_error TEXT DEFAULT '',
+  last_used_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.sorot_tokens ADD COLUMN IF NOT EXISTS units_used INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.sorot_tokens ADD COLUMN IF NOT EXISTS units_limit INTEGER NOT NULL DEFAULT 1000;
+ALTER TABLE public.sorot_tokens ADD COLUMN IF NOT EXISTS is_exhausted BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.sorot_tokens ADD COLUMN IF NOT EXISTS last_error TEXT DEFAULT '';
+ALTER TABLE public.sorot_tokens ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMPTZ;
 
 -- Index untuk sorting user terbaru di dashboard admin
 CREATE INDEX IF NOT EXISTS idx_sorot_users_last_seen ON public.sorot_users (last_seen DESC);

@@ -334,11 +334,11 @@
 
           <div class="metric-cell">
             <div class="metric-label">
-              <span>Cooldown Nodes</span>
-              <span>Circuit Breaker</span>
+              <span>Cooldown / Habis</span>
+              <span>Circuit & Quota</span>
             </div>
             <div class="metric-value num" id="metricCooldownNodes">0</div>
-            <div class="metric-hint">Node dalam masa jeda 60s</div>
+            <div class="metric-hint" id="metricCooldownHint">Node dalam masa jeda / kuota habis</div>
           </div>
 
           <div class="metric-cell">
@@ -622,7 +622,15 @@
     function renderPoolMetrics(data) {
       document.getElementById('metricPoolSize').textContent = data.poolSize ?? 0;
       document.getElementById('metricHealthyNodes').textContent = data.healthyNodes ?? 0;
-      document.getElementById('metricCooldownNodes').textContent = data.coolingDownNodes ?? 0;
+      const cooldownCount = data.coolingDownNodes ?? 0;
+      const exhaustedCount = data.exhaustedNodes ?? 0;
+      document.getElementById('metricCooldownNodes').textContent = cooldownCount + exhaustedCount;
+      const hintEl = document.getElementById('metricCooldownHint');
+      if (hintEl) {
+        hintEl.textContent = exhaustedCount > 0
+          ? `${cooldownCount} cooldown, ${exhaustedCount} kuota habis`
+          : 'Node dalam masa jeda 60s';
+      }
       document.getElementById('metricCurrentIndex').textContent = '#' + (data.currentIndex ?? 0);
     }
 
@@ -637,10 +645,21 @@
       }
 
       nodesListContainer.innerHTML = nodes.map(node => {
-        const isHealthy = node.status === 'HEALTHY';
-        const badgeClass = isHealthy ? 'pill-viral' : 'pill-underperforming';
-        const badgeText = isHealthy ? 'HEALTHY' : `COOLDOWN (${node.cooldownRemainingSec || 0}s)`;
+        const isExhausted = Boolean(node.isExhausted || node.status === 'EXHAUSTED');
+        const isHealthy = !isExhausted && node.status === 'HEALTHY';
+        const badgeClass = isExhausted ? 'pill-underperforming' : (isHealthy ? 'pill-viral' : 'pill-passive');
+        const badgeText = isExhausted
+          ? 'QUOTA HABIS'
+          : (isHealthy ? 'HEALTHY' : `COOLDOWN (${node.cooldownRemainingSec || 0}s)`);
         const accountName = node.name || `Akun ${node.id.replace('node-', '')}`;
+
+        const usedUnits = node.unitsUsed || 0;
+        const limitUnits = node.unitsLimit || 1000;
+        const estRemaining = Math.max(0, limitUnits - usedUnits);
+        const pct = Math.min(100, Math.round((usedUnits / Math.max(1, limitUnits)) * 100));
+        const barColor = (isExhausted || pct >= 95)
+          ? 'var(--color-error)'
+          : (pct >= 75 ? '#d97706' : 'var(--color-accent)');
 
         return `
           <div class="node-item-card" id="card-${node.id}">
@@ -657,6 +676,17 @@
               <button type="button" class="btn btn-sm" style="padding: 2px 6px; font-size: 10px; margin-left: 6px;" onclick="toggleTokenReveal('${node.id}', '${escapeHtml(node.token || '')}')">Reveal</button>
             </div>
 
+            <div style="background: var(--color-paper); border: var(--rule-hair) solid var(--color-rule-2); border-radius: var(--radius-input); padding: 8px 10px; margin-top: 2px;">
+              <div style="display: flex; justify-content: space-between; align-items: center; font-size: 11px; margin-bottom: 5px;">
+                <span style="color: var(--color-muted);">Est. Unit Terpakai (Sorot): <strong style="color: var(--color-ink); font-family: var(--font-outlier);">${usedUnits} / ${limitUnits}</strong></span>
+                <span style="font-weight: 700; color: ${isExhausted ? 'var(--color-error)' : 'var(--color-accent-deep)'}; font-family: var(--font-outlier);">${isExhausted ? 'Habis (401/402)' : `Sisa ~${estRemaining} unit`}</span>
+              </div>
+              <div style="width: 100%; height: 6px; background: var(--color-paper-2); border-radius: 999px; overflow: hidden;">
+                <div style="width: ${isExhausted ? 100 : pct}%; height: 100%; background: ${barColor}; transition: width 0.25s ease;"></div>
+              </div>
+              ${node.lastError ? `<div style="font-size: 10px; color: var(--color-error); margin-top: 5px; word-break: break-word;">Last Error: ${escapeHtml(node.lastError)}</div>` : ''}
+            </div>
+
             <div class="node-item-stats">
               <span>Requests: <strong>${node.totalRequests || 0}</strong></span>
               <span>Sukses: <strong>${node.totalSuccesses || 0}</strong></span>
@@ -665,6 +695,8 @@
 
             <div class="node-item-actions">
               <button type="button" class="btn btn-sm" onclick="promptRenameNode('${node.id}', '${escapeHtml(accountName)}')">Ganti Nama</button>
+              <button type="button" class="btn btn-sm" onclick="promptSetNodeLimit('${node.id}', ${limitUnits})">Atur Limit Unit</button>
+              <button type="button" class="btn btn-sm" onclick="resetNodeUnitsAndStatus('${node.id}')">Reset Unit / Status</button>
               <button type="button" class="btn btn-sm" onclick="testNodeConnection('${node.id}', '${escapeHtml(node.token || '')}')">Test Node</button>
               <button type="button" class="btn btn-sm" style="color: var(--color-error);" onclick="deleteNode('${node.id}')">Hapus</button>
               <span id="status-${node.id}" style="font-size: var(--text-xs); color: var(--color-muted); align-self: center;"></span>
@@ -673,6 +705,60 @@
         `;
       }).join('');
     }
+
+    window.promptSetNodeLimit = async function(nodeId, currentLimit) {
+      const val = prompt(`Masukkan estimasi kapasitas unit paket Browserless untuk ${nodeId} (contoh: 1000 untuk Free, 20000 untuk Starter):`, String(currentLimit || 1000));
+      if (val === null) return;
+      const parsed = parseInt(val, 10);
+      if (isNaN(parsed) || parsed < 1) {
+        alert('Masukkan angka kapasitas unit yang valid (>= 1).');
+        return;
+      }
+      try {
+        const res = await fetch('/api/admin/tokens', {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-admin-code': activeAdminCode
+          },
+          body: JSON.stringify({ id: nodeId, unitsLimit: parsed })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          currentPoolData = data;
+          renderPoolMetrics(data);
+          renderNodesList(data.nodes || []);
+        } else {
+          alert(`Gagal update limit: ${data.error}`);
+        }
+      } catch (e) {
+        alert(`Error: ${e.message}`);
+      }
+    };
+
+    window.resetNodeUnitsAndStatus = async function(nodeId) {
+      if (!confirm(`Reset estimasi unit terpakai ${nodeId} ke 0 dan pulihkan status HEALTHY?`)) return;
+      try {
+        const res = await fetch('/api/admin/tokens', {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-admin-code': activeAdminCode
+          },
+          body: JSON.stringify({ id: nodeId, unitsUsed: 0, resetExhausted: true })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          currentPoolData = data;
+          renderPoolMetrics(data);
+          renderNodesList(data.nodes || []);
+        } else {
+          alert(`Gagal reset node: ${data.error}`);
+        }
+      } catch (e) {
+        alert(`Error: ${e.message}`);
+      }
+    };
 
     window.promptRenameNode = async function(nodeId, oldName) {
       const newName = prompt(`Masukkan nama baru untuk ${nodeId}:`, oldName);
@@ -727,10 +813,24 @@
           body: JSON.stringify({ token })
         });
         const result = await res.json();
+        // Refresh pool status so any EXHAUSTED/HEALTHY transition reflects immediately
+        try {
+          const poolRes = await fetch('/api/admin/tokens', { headers: { 'x-admin-code': activeAdminCode } });
+          const poolData = await poolRes.json();
+          if (poolData.ok) {
+            currentPoolData = poolData;
+            renderPoolMetrics(poolData);
+            renderNodesList(poolData.nodes || []);
+          }
+        } catch (e) {}
+
+        const updatedStatusSpan = document.getElementById(`status-${nodeId}`);
         if (result.ok) {
-          if (statusSpan) statusSpan.textContent = `Online (${result.latencyMs}ms)`;
+          if (updatedStatusSpan) updatedStatusSpan.textContent = `Online (${result.latencyMs}ms)`;
+        } else if (result.exhausted) {
+          if (updatedStatusSpan) updatedStatusSpan.textContent = `Kuota Habis (401/402)`;
         } else {
-          if (statusSpan) statusSpan.textContent = `Gagal: ${result.error?.slice(0, 40)}`;
+          if (updatedStatusSpan) updatedStatusSpan.textContent = `Gagal: ${result.error?.slice(0, 40)}`;
         }
       } catch (err) {
         if (statusSpan) statusSpan.textContent = `Error: ${err.message}`;

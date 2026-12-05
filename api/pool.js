@@ -60,7 +60,7 @@ class BrowserlessPool {
   }
 
   /**
-   * Loads persisted Browserless tokens from Supabase (if configured) and merges with env tokens.
+   * Loads persisted Browserless tokens and unit telemetry from Supabase (if configured).
    */
   async ensureDbSync() {
     if (this._dbSynced || !db.isConfigured()) return;
@@ -84,9 +84,24 @@ class BrowserlessPool {
           process.env.BROWSERLESS_TOKENS = combinedStr;
           this.loadTokensFromRawList(merged);
         }
+
+        // Hydrate telemetry for matching nodes from Supabase
+        for (const row of dbTokens) {
+          const node = this.nodes.find(n => n.token === row.token);
+          if (node) {
+            if (typeof row.units_used === 'number') node.unitsUsed = row.units_used;
+            if (typeof row.units_limit === 'number' && row.units_limit > 0) node.unitsLimit = row.units_limit;
+            if (row.is_exhausted) {
+              node.isExhausted = true;
+              node.status = 'EXHAUSTED';
+            }
+            if (row.last_error) node.lastError = row.last_error;
+            if (row.last_used_at) node.lastSuccessTime = new Date(row.last_used_at).getTime();
+          }
+        }
       } else if (this.nodes.length > 0) {
         // Seed initial env tokens into Supabase once
-        await db.syncTokens(this.nodes.map(n => ({ id: n.id, name: n.name, token: n.token })));
+        await db.syncTokens(this.nodes);
       }
     } catch (e) {
       console.warn('[BrowserlessPool] Supabase token sync skipped:', e.message);
@@ -187,6 +202,9 @@ class BrowserlessPool {
         wsBase,
         wsEndpoint: `${wsBase}?token=${encodeURIComponent(token)}&stealth`,
         status: existing?.status || 'HEALTHY',
+        isExhausted: existing?.isExhausted || false,
+        unitsUsed: existing?.unitsUsed || 0,
+        unitsLimit: existing?.unitsLimit || 1000,
         totalRequests: existing?.totalRequests || 0,
         totalSuccesses: existing?.totalSuccesses || 0,
         totalFailures: existing?.totalFailures || 0,
@@ -329,14 +347,56 @@ class BrowserlessPool {
     return { removedId: targetNode.id, remaining: this.nodes.length };
   }
 
+  isQuotaExhaustedError(errMessage) {
+    return /(Unexpected server response: (401|402)|401 Unauthorized|402 Payment|quota|units? (exhausted|exceeded|depleted|limit)|out of units|billing|insufficient credits)/i.test(
+      String(errMessage || '')
+    );
+  }
+
+  /**
+   * Updates estimated quota settings or resets exhausted state for a node
+   */
+  updateTokenQuota(targetIdOrToken, { unitsUsed, unitsLimit, resetExhausted } = {}) {
+    const node = this.nodes.find(n => n.id === targetIdOrToken || n.token === targetIdOrToken);
+    if (!node) {
+      throw new Error(`Token atau node "${targetIdOrToken}" tidak ditemukan`);
+    }
+
+    if (unitsUsed !== undefined) {
+      node.unitsUsed = Math.max(0, parseInt(unitsUsed, 10) || 0);
+    }
+    if (unitsLimit !== undefined) {
+      node.unitsLimit = Math.max(1, parseInt(unitsLimit, 10) || 1000);
+    }
+    if (resetExhausted) {
+      node.isExhausted = false;
+      node.status = 'HEALTHY';
+      node.consecutiveFailures = 0;
+      node.cooldownUntil = 0;
+      node.lastError = null;
+    }
+
+    if (db.isConfigured()) {
+      db.updateTokenTelemetry(node.token, {
+        unitsUsed: node.unitsUsed,
+        unitsLimit: node.unitsLimit,
+        isExhausted: node.isExhausted,
+        lastError: node.lastError || ''
+      }).catch(() => {});
+    }
+
+    return { ok: true, node };
+  }
+
   /**
    * Tests a single token by attempting a quick connect to Browserless
    */
   async testConnection(token) {
     let testBrowser;
     const start = Date.now();
+    const clean = (token || '').trim();
+    const matchedNode = this.nodes.find(n => n.token === clean);
     try {
-      const clean = (token || '').trim();
       if (!clean) throw new Error('Token string cannot be empty');
       const wsBase = process.env.BROWSERLESS_HOST || 'wss://chrome.browserless.io';
       const endpoint = `${wsBase}?token=${encodeURIComponent(clean)}&stealth=true`;
@@ -346,9 +406,35 @@ class BrowserlessPool {
         timeout: 12000
       });
       const latencyMs = Date.now() - start;
+
+      if (matchedNode) {
+        matchedNode.isExhausted = false;
+        matchedNode.status = 'HEALTHY';
+        matchedNode.consecutiveFailures = 0;
+        matchedNode.cooldownUntil = 0;
+        matchedNode.lastError = null;
+        if (db.isConfigured()) {
+          db.updateTokenTelemetry(matchedNode.token, { isExhausted: false, lastError: '' }).catch(() => {});
+        }
+      }
+
       return { ok: true, latencyMs };
     } catch (err) {
-      return { ok: false, error: err.message, latencyMs: Date.now() - start };
+      const exhausted = this.isQuotaExhaustedError(err.message);
+      if (matchedNode) {
+        matchedNode.lastError = err.message;
+        if (exhausted) {
+          matchedNode.isExhausted = true;
+          matchedNode.status = 'EXHAUSTED';
+        }
+        if (db.isConfigured()) {
+          db.updateTokenTelemetry(matchedNode.token, {
+            isExhausted: matchedNode.isExhausted,
+            lastError: err.message
+          }).catch(() => {});
+        }
+      }
+      return { ok: false, exhausted, error: err.message, latencyMs: Date.now() - start };
     } finally {
       if (testBrowser) {
         try { await testBrowser.disconnect(); } catch (e) {}
@@ -357,7 +443,7 @@ class BrowserlessPool {
   }
 
   /**
-   * Round-Robin Node Selector with Circuit-Breaker Awareness
+   * Round-Robin Node Selector with Circuit-Breaker & Quota-Exhaustion Awareness
    */
   getNextNode(excludeNodeIds = new Set()) {
     if (this.nodes.length === 0) {
@@ -372,6 +458,10 @@ class BrowserlessPool {
 
     for (let i = 0; i < availableNodes.length; i++) {
       const node = availableNodes[(this.currentIndex + i) % availableNodes.length];
+
+      if (node.isExhausted || node.status === 'EXHAUSTED') {
+        continue;
+      }
 
       if (node.status === 'COOLDOWN') {
         if (now >= node.cooldownUntil) {
@@ -388,9 +478,12 @@ class BrowserlessPool {
       return node;
     }
 
-    const sorted = [...availableNodes].sort((a, b) => a.cooldownUntil - b.cooldownUntil);
+    // Fallback: prefer cooling-down nodes before probing exhausted nodes
+    const nonExhausted = availableNodes.filter(n => !n.isExhausted && n.status !== 'EXHAUSTED');
+    const fallbackPool = nonExhausted.length > 0 ? nonExhausted : availableNodes;
+    const sorted = [...fallbackPool].sort((a, b) => (a.cooldownUntil || 0) - (b.cooldownUntil || 0));
     const emergencyNode = sorted[0];
-    console.warn(`[BrowserlessPool] All nodes currently cooling down. Forcing probe on ${emergencyNode.id} (${emergencyNode.name} - ${emergencyNode.maskedToken})`);
+    console.warn(`[BrowserlessPool] No healthy nodes ready. Forcing probe on ${emergencyNode.id} (${emergencyNode.name} - ${emergencyNode.maskedToken})`);
     return emergencyNode;
   }
 
@@ -419,12 +512,25 @@ class BrowserlessPool {
         const result = await actionFn(node, { attempt, maxAttempts });
 
         const elapsed = Date.now() - startTime;
+        // Browserless bills 1 unit per 30s (or fraction thereof)
+        const unitsConsumed = Math.max(1, Math.ceil(elapsed / 30000));
         node.totalSuccesses++;
         node.consecutiveFailures = 0;
+        node.isExhausted = false;
         node.status = 'HEALTHY';
+        node.unitsUsed = (node.unitsUsed || 0) + unitsConsumed;
         node.lastSuccessTime = Date.now();
 
-        console.log(`${logPrefix} -> SUCCESS (${elapsed}ms)`);
+        if (db.isConfigured()) {
+          db.updateTokenTelemetry(node.token, {
+            unitsUsed: node.unitsUsed,
+            isExhausted: false,
+            lastError: '',
+            lastUsedAt: new Date(node.lastSuccessTime).toISOString()
+          }).catch(() => {});
+        }
+
+        console.log(`${logPrefix} -> SUCCESS (${elapsed}ms, ~${unitsConsumed} unit)`);
 
         if (result && typeof result === 'object' && !Array.isArray(result)) {
           result._poolMeta = {
@@ -455,10 +561,21 @@ class BrowserlessPool {
 
         console.error(`${logPrefix} -> FAILED (${elapsed}ms): ${err.message}`);
 
-        if (node.consecutiveFailures >= this.maxConsecutiveFailures) {
+        if (this.isQuotaExhaustedError(err.message)) {
+          node.isExhausted = true;
+          node.status = 'EXHAUSTED';
+          console.warn(`[BrowserlessPool] Node ${node.id} [${node.name}] marked EXHAUSTED (quota depleted)`);
+        } else if (node.consecutiveFailures >= this.maxConsecutiveFailures) {
           node.status = 'COOLDOWN';
           node.cooldownUntil = Date.now() + this.cooldownMs;
           console.warn(`[BrowserlessPool] Node ${node.id} [${node.name}] (${node.maskedToken}) tripped into COOLDOWN for ${this.cooldownMs / 1000}s`);
+        }
+
+        if (db.isConfigured()) {
+          db.updateTokenTelemetry(node.token, {
+            isExhausted: node.isExhausted,
+            lastError: err.message
+          }).catch(() => {});
         }
 
         if (attempt < maxAttempts) {
@@ -478,23 +595,34 @@ class BrowserlessPool {
     const now = Date.now();
     return {
       poolSize: this.nodes.length,
-      healthyNodes: this.nodes.filter(n => n.status === 'HEALTHY' && n.cooldownUntil <= now).length,
-      coolingDownNodes: this.nodes.filter(n => n.status === 'COOLDOWN' && n.cooldownUntil > now).length,
+      healthyNodes: this.nodes.filter(n => !n.isExhausted && n.status === 'HEALTHY' && n.cooldownUntil <= now).length,
+      coolingDownNodes: this.nodes.filter(n => !n.isExhausted && n.status === 'COOLDOWN' && n.cooldownUntil > now).length,
+      exhaustedNodes: this.nodes.filter(n => n.isExhausted || n.status === 'EXHAUSTED').length,
       currentIndex: this.currentIndex,
-      nodes: this.nodes.map(n => ({
-        id: n.id,
-        name: n.name || `Akun ${n.id.replace('node-', '')}`,
-        maskedToken: n.maskedToken,
-        token: isAdmin ? n.token : undefined,
-        status: n.status === 'COOLDOWN' && now >= n.cooldownUntil ? 'RECOVERING' : n.status,
-        totalRequests: n.totalRequests,
-        totalSuccesses: n.totalSuccesses,
-        totalFailures: n.totalFailures,
-        consecutiveFailures: n.consecutiveFailures,
-        cooldownRemainingSec: n.cooldownUntil > now ? Math.ceil((n.cooldownUntil - now) / 1000) : 0,
-        lastError: n.lastError,
-        lastSuccessTime: n.lastSuccessTime ? new Date(n.lastSuccessTime).toISOString() : null
-      }))
+      nodes: this.nodes.map(n => {
+        const unitsUsed = n.unitsUsed || 0;
+        const unitsLimit = n.unitsLimit || 1000;
+        return {
+          id: n.id,
+          name: n.name || `Akun ${n.id.replace('node-', '')}`,
+          maskedToken: n.maskedToken,
+          token: isAdmin ? n.token : undefined,
+          status: (n.isExhausted || n.status === 'EXHAUSTED')
+            ? 'EXHAUSTED'
+            : (n.status === 'COOLDOWN' && now >= n.cooldownUntil ? 'RECOVERING' : n.status),
+          isExhausted: Boolean(n.isExhausted || n.status === 'EXHAUSTED'),
+          unitsUsed,
+          unitsLimit,
+          estimatedRemaining: Math.max(0, unitsLimit - unitsUsed),
+          totalRequests: n.totalRequests,
+          totalSuccesses: n.totalSuccesses,
+          totalFailures: n.totalFailures,
+          consecutiveFailures: n.consecutiveFailures,
+          cooldownRemainingSec: n.cooldownUntil > now ? Math.ceil((n.cooldownUntil - now) / 1000) : 0,
+          lastError: n.lastError,
+          lastSuccessTime: n.lastSuccessTime ? new Date(n.lastSuccessTime).toISOString() : null
+        };
+      })
     };
   }
 }

@@ -338,19 +338,64 @@ class SupabaseDB {
       await this.request('sorot_tokens?id=not.is.null', { method: 'DELETE' });
       if (items.length === 0) return;
 
-      const payload = items.map((item, idx) => ({
+      const richPayload = items.map((item, idx) => ({
         id: item.id || `node-${idx + 1}`,
         name: item.name || `Akun ${idx + 1}`,
-        token: item.token
+        token: item.token,
+        units_used: item.unitsUsed || 0,
+        units_limit: item.unitsLimit || 1000,
+        is_exhausted: Boolean(item.isExhausted),
+        last_error: item.lastError || '',
+        last_used_at: item.lastSuccessTime ? new Date(item.lastSuccessTime).toISOString() : null
       }));
 
-      await this.request('sorot_tokens', {
-        method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates' },
-        body: payload
-      });
+      try {
+        await this.request('sorot_tokens', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates' },
+          body: richPayload
+        });
+      } catch (colErr) {
+        if (/units_used|units_limit|is_exhausted|last_error|last_used_at/i.test(colErr.message)) {
+          const basicPayload = items.map((item, idx) => ({
+            id: item.id || `node-${idx + 1}`,
+            name: item.name || `Akun ${idx + 1}`,
+            token: item.token
+          }));
+          await this.request('sorot_tokens', {
+            method: 'POST',
+            headers: { Prefer: 'resolution=merge-duplicates' },
+            body: basicPayload
+          });
+        } else {
+          throw colErr;
+        }
+      }
     } catch (e) {
       console.warn('[SupabaseDB] Failed to sync tokens:', e.message);
+    }
+  }
+
+  async updateTokenTelemetry(token, telemetry = {}) {
+    if (!this.isConfigured() || !token) return;
+    try {
+      const patch = {};
+      if (telemetry.unitsUsed !== undefined) patch.units_used = Math.max(0, parseInt(telemetry.unitsUsed, 10) || 0);
+      if (telemetry.unitsLimit !== undefined) patch.units_limit = Math.max(0, parseInt(telemetry.unitsLimit, 10) || 0);
+      if (telemetry.isExhausted !== undefined) patch.is_exhausted = Boolean(telemetry.isExhausted);
+      if (telemetry.lastError !== undefined) patch.last_error = String(telemetry.lastError || '').slice(0, 500);
+      if (telemetry.lastUsedAt !== undefined) patch.last_used_at = telemetry.lastUsedAt;
+      if (Object.keys(patch).length === 0) return;
+
+      await this.request(`sorot_tokens?token=eq.${encodeURIComponent(token)}`, {
+        method: 'PATCH',
+        body: patch
+      });
+    } catch (e) {
+      // Silently ignore if optional columns have not been migrated yet
+      if (!/units_used|units_limit|is_exhausted|last_error|last_used_at/i.test(e.message)) {
+        console.warn('[SupabaseDB] Failed updating token telemetry:', e.message);
+      }
     }
   }
 }

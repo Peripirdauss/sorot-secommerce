@@ -793,18 +793,28 @@ module.exports = async (req, res) => {
       });
     }
 
-    // 4. Update custom account name/alias
+    // 4. Update custom account name/alias or quota telemetry
     if (parsed.pathname === '/api/admin/tokens' && req.method === 'PATCH') {
       const target = body?.id || body?.token;
       const newName = body?.name;
-      if (!target || !newName) {
-        return res.status(400).json({ error: 'Target node ID/token dan nama baru wajib diisi' });
+      const hasQuotaUpdate = body?.unitsUsed !== undefined || body?.unitsLimit !== undefined || body?.resetExhausted !== undefined;
+      if (!target || (!newName && !hasQuotaUpdate)) {
+        return res.status(400).json({ error: 'Target node ID/token serta nama atau pembaruan kuota wajib diisi' });
       }
       try {
-        pool.updateTokenName(target, newName);
+        if (newName) {
+          pool.updateTokenName(target, newName);
+        }
+        if (hasQuotaUpdate) {
+          pool.updateTokenQuota(target, {
+            unitsUsed: body?.unitsUsed,
+            unitsLimit: body?.unitsLimit,
+            resetExhausted: body?.resetExhausted
+          });
+        }
         return res.status(200).json({
           ok: true,
-          message: `Nama akun berhasil diperbarui menjadi "${newName}"`,
+          message: `Pengaturan node ${target} berhasil diperbarui`,
           ...pool.getStatus(true)
         });
       } catch (err) {
